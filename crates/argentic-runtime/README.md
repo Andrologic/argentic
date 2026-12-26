@@ -105,6 +105,9 @@ authority or credentials. Each executable harness requires explicit operator opt
 
 For a complete example, follow the [operator guide](../../docs/revue-orchestree.md).
 Start a Unix server, detach a client and reconnect to a pending human decision.
+The [provider-free example](examples/fixtures/deux-verifications.json)
+includes a five-second wait. The [client](examples/operate.py) can inspect,
+pause, resume and stop a run that supports these controls.
 The [three-harness review](examples/fixtures/revue-en-trois-versions.json)
 uses a continuous author and two independent reviewers. The host can bound
 [concurrency](../../docs/scheduling.md), inspect [sessions](../../docs/harness-sessions.md)

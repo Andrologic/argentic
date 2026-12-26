@@ -155,11 +155,19 @@ pub(super) async fn read_system_stop_tx(
     .fetch_optional(&mut *db)
     .await?;
     let Some(row) = row else { return Ok(None) };
+    // Stop keys, unlike controlRun IDs, are unique across the data store.
+    // A caller can retry an old key after a restart on a different run.
+    if row.try_get::<&str, _>("system_id")? != request.system_start_id {
+        return Err(failure(
+            "CORRELATION",
+            "requestId",
+            "This Stop request ID belongs to another run. Choose a new ID unique to this data directory",
+        ));
+    }
     let receipt: NativeSystemStopReceipt030 = serde_json::from_str(row.try_get("receipt_json")?)?;
     let state: FlowState030 = serde_json::from_str(row.try_get("state_json")?)?;
     let identity = &receipt.identity;
-    if row.try_get::<&str, _>("system_id")? != request.system_start_id
-        || row.try_get::<String, _>("request_json")? != serde_json::to_string(request)?
+    if row.try_get::<String, _>("request_json")? != serde_json::to_string(request)?
         || receipt.request_id != request.request_id
         || identity.system_start_id != request.system_start_id
         || identity.flow_invocation_id != row.try_get::<&str, _>("invocation_id")?

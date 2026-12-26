@@ -1,0 +1,23 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "deux-verifications",
+  "agents": {},
+  "flow": {
+    "entry": "premiere",
+    "steps": {
+      "premiere": {
+        "type": "approval",
+        "title": "Demander une seconde vérification ?",
+        "timeoutMs": 3600000,
+        "next": { "continue": "delai", "cancel": [] }
+      },
+      "delai": { "type": "wait", "durationMs": 5000, "next": "seconde" },
+      "seconde": {
+        "type": "approval",
+        "title": "Confirmer le résultat ?",
+        "timeoutMs": 3600000,
+        "next": { "yes": [], "no": [] }
+      }
+    }
+  }
+}

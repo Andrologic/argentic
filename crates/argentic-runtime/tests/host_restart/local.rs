@@ -74,6 +74,130 @@ async fn clean_exit(child: &mut Child) {
     assert!(status.success(), "{status}");
 }
 
+async fn operator_client(root: &Path, args: &[&str], input: &str, success: bool) -> String {
+    let mut child = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/operate.py"))
+        .args(args)
+        .args(["--host", env!("CARGO_BIN_EXE_argentic-host"), "--data"])
+        .arg(root.join("data"))
+        .env("PYTHONUTF8", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    if !input.is_empty() {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .await
+            .unwrap();
+    }
+    let out = timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status.success(), success, "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn example_operator_controls_are_explicit_and_retry_only_the_same_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("workspace")).unwrap();
+    std::fs::write(
+        root.join("source.json"),
+        include_bytes!("../../examples/fixtures/deux-verifications.json"),
+    )
+    .unwrap();
+    std::fs::write(root.join("policy.json"), POLICY).unwrap();
+    let mut host = listen(root).await;
+    let mut observer = attach(root).await;
+    let client = async |args: &[&str], success| operator_client(root, args, "", success).await;
+    client(&["status", "demo"], false).await;
+    client(&["stop", "demo", "--operation-id", "empty"], false).await;
+    assert_eq!(observer.result(json!({"op":"runs"})).await, json!([]));
+
+    let entry = root.join("message.json");
+    let launch = ["start", "demo", "--entry-file", entry.to_str().unwrap()];
+    let message = "{\r\n\"resources\":{\"input\":{\"value\":123.00}}\r\n}";
+    std::fs::write(&entry, message).unwrap();
+    let first = client(&launch, true).await;
+    assert_eq!(client(&launch, true).await, first);
+    for changed in [
+        message.replace("123.00", "123"),
+        message.replace("\r\n", "\n"),
+    ] {
+        std::fs::write(&entry, changed).unwrap();
+        client(&launch, false).await;
+    }
+    let runs = observer.result(json!({"op":"runs"})).await;
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    let identity = &runs[0]["receipt"]["identity"];
+    let scope = json!({"systemStartId":identity["systemStartId"],"source":runs[0]["source"]});
+    let pending = observer.approval(&scope, None).await;
+    let status = ["status", "demo"];
+    let active = client(&status, true).await;
+    assert!(active.contains(pending["id"].as_str().unwrap()), "{active}");
+    client(&["pause", "demo"], false).await;
+    let pause = ["pause", "demo", "--operation-id", "pause-1"];
+    let ticket = client(&pause, true).await;
+    assert_eq!(client(&pause, true).await, ticket);
+    client(&["resume", "demo", "--operation-id", "pause-1"], false).await;
+    assert!(client(&status, true).await.contains("Exécution en pause"));
+    let resume = ["resume", "demo", "--operation-id", "resume-1"];
+    client(&resume, true).await;
+    // A replayed pause cannot suspend the resumed execution a second time.
+    assert_eq!(client(&pause, true).await, ticket);
+    assert!(!client(&status, true).await.contains("Exécution en pause"));
+    let stop = ["stop", "demo", "--operation-id", "stop-1"];
+    client(&stop, true).await;
+    assert_eq!(verdict(&mut observer, &scope, identity).await, "cancelled");
+    client(&stop, true).await;
+    let terminal = client(&status, true).await;
+    assert!(
+        terminal.contains("cancelled") && terminal.contains("décision annulée"),
+        "{terminal}"
+    );
+    observer.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut host).await;
+
+    // A Stop key remains bound to its original run across host restarts.
+    let mut host = listen(root).await;
+    let mut observer = attach(root).await;
+    let (other, other_scope) = start(&mut observer).await;
+    let pending = observer.approval(&other_scope, None).await;
+    let collision = observer
+        .send(json!({"op":"stop","requestId":"stop-1",
+        "systemStartId":other["systemStartId"]}))
+        .await;
+    assert_eq!(collision["error"]["code"], "CORRELATION", "{collision}");
+    assert_eq!(collision["error"]["pointer"], "requestId", "{collision}");
+    assert!(collision["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("another run"));
+    assert_eq!(
+        observer.approval(&other_scope, None).await["id"],
+        pending["id"]
+    );
+    client(
+        &["stop", "start-approval-run", "--operation-id", "stop-2"],
+        true,
+    )
+    .await;
+    assert_eq!(
+        verdict(&mut observer, &other_scope, &other).await,
+        "cancelled"
+    );
+    observer.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut host).await;
+}
+
 #[tokio::test]
 async fn example_operator_detaches_without_deciding_and_reads_the_final_choice_after_shutdown() {
     let temp = fixture_for_contract("agsdl-0.7.0", wait_flow(3_600_000));
@@ -81,38 +205,7 @@ async fn example_operator_detaches_without_deciding_and_reads_the_final_choice_a
     let mut host = listen(root).await;
     let mut observer = attach(root).await;
     let client = async |action: &str, request: &str, input: &str, success: bool| {
-        let mut child = Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/operate.py"))
-            .args([
-                action,
-                request,
-                "--host",
-                env!("CARGO_BIN_EXE_argentic-host"),
-                "--data",
-            ])
-            .arg(root.join("data"))
-            .env("PYTHONUTF8", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        if !input.is_empty() {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .await
-                .unwrap();
-        }
-        let out = timeout(Duration::from_secs(30), child.wait_with_output())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(out.status.success(), success, "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
+        operator_client(root, &[action, request], input, success).await
     };
     let operator = async |action: &str, input: &str, success: bool| {
         client(action, "demo", input, success).await

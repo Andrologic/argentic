@@ -7,10 +7,11 @@
   host requires restart support for waits. It can resume one continuous
   Argentic instance alongside completed Codex, Claude Code and OpenCode
   missions with `"instance": "new"`. See the [recovery rules](docs/wait-runtime.md).
-- The [operator example](docs/revue-orchestree.md) covers a human-only
-  decision and a three-harness review with up to three versions. The client
-  follows paginated changes, indicates admission and holds, and reports
-  interrupted work and attested stops.
+- The [operator example](docs/revue-orchestree.md) covers human decisions
+  separated by a durable wait and a three-harness review with up to three
+  versions. The client reads an optional entry file, follows paginated
+  changes, identifies the branch before a decision and shows withdrawn
+  requests. It supports explicit pause, resume and Stop operations.
 
 - Native Argentic confirms operator holds at safe boundaries. Plan reviews
   remain visible while paused. HTTP retries recheck pending steering and

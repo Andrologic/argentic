@@ -1882,6 +1882,11 @@ A hold can commit while an admitted steer is awaiting confirmation. The
 receipt retains the checkpoint where the provider send was admitted and
 the later checkpoint where the host recorded the outcome.
 
+Use a unique `requestId` for each Stop in the entire data directory, even
+after a restart. Retrying the same ID for the same run retrieves its Stop
+state. Reusing the ID on another run returns `CORRELATION` at `requestId`
+and leaves that run untouched.
+
 A 0.4.0 `stop` response with kind `requested` acknowledges a durable whole-run
 stop. Poll `inspect` for `stopping: true` while the executors are still
 terminating. The terminal verdict is `cancelled` after physical confirmation.

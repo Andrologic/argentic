@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Client de démonstration pour les workflows d’approbation AgSDL."""
+"""Consultation, décisions et commandes explicites pour un hôte AgSDL local."""
 
 import argparse
 from collections import Counter
@@ -11,6 +11,8 @@ import subprocess
 import sys
 import time
 import unicodedata
+
+MAX_LINE_BYTES = 8 * 1024 * 1024
 
 
 class ReplayBusy(RuntimeError):
@@ -91,8 +93,10 @@ def connection(args):
             return json.loads(line)
 
         def call(op, **fields):
-            command = json.dumps({"op": op, **fields}, allow_nan=False)
-            proxy.stdin.write(command.encode() + b"\n")
+            command = json.dumps({"op": op, **fields}, ensure_ascii=False, allow_nan=False).encode() + b"\n"
+            if len(command) > MAX_LINE_BYTES:
+                raise RuntimeError("La commande dépasse la limite de 8 Mio de l’hôte.")
+            proxy.stdin.write(command)
             proxy.stdin.flush()
             reply = read()
             if "result" not in reply:
@@ -120,11 +124,23 @@ def connection(args):
 
 def locate(call, args):
     # Une reprise ne doit jamais provoquer un nouveau Start par inadvertance.
+    entry = {"deliveryId": args.request, "messageJson": "{}"}
+    if args.entry_file is not None:
+        # Conserver même les fins de ligne et l’écriture exacte des nombres.
+        with open(args.entry_file, "rb") as stream:
+            data = stream.read(MAX_LINE_BYTES + 1)
+        if len(data) > MAX_LINE_BYTES:
+            raise RuntimeError("Le message d’entrée dépasse la limite de 8 Mio de l’hôte.")
+        entry["messageJson"] = data.decode("utf-8")
     page = {}
     while True:
         result = call("runs", page=page)
         for run in result["runs"]:
             if run["requestId"] == args.request:
+                if args.entry_file is not None:
+                    # Seul l’hôte conserve le message d’origine et peut
+                    # vérifier que cette nouvelle soumission est identique.
+                    return call("start", requestId=args.request, entry=entry)
                 return run
         if result["nextPage"] is None:
             break
@@ -133,7 +149,6 @@ def locate(call, args):
         raise RuntimeError("Exécution introuvable. Vérifiez le répertoire et l’identifiant.")
     if call("capacity").get("shutdownStarted"):
         raise RuntimeError("Cet hôte en cours d’arrêt accepte uniquement la consultation.")
-    entry = {"deliveryId": args.request, "messageJson": "{}"}
     report = call("preflight", entry=entry)
     if not (report["static"]["valid"] and report["runtime"]["supported"]
             and report["entryValidation"]["shapeValid"]):
@@ -379,11 +394,11 @@ def decision_outcome(state):
     return "sans décision"
 
 
-def finish(call, query, page):
+def finish(call, query, page, *, once=False):
     # Plusieurs observateurs peuvent atteindre le verdict au même instant.
     # Réessayer uniquement la lecture, jamais le dépôt d’une décision.
-    delays = iter((0.05, 0.1, 0.2, 0.4, 0.8))
-    pending = 3
+    delays = iter(()) if once else iter((0.05, 0.1, 0.2, 0.4, 0.8))
+    pending = 0 if once else 3
     while True:
         try:
             status = call("verify", query=query)["status"]
@@ -500,7 +515,7 @@ def report_transition(request, seen, paused):
     print(label, display(identifier), flush=True)
 
 
-def observe(call, query, interactive, seen, *, all_requests=False):
+def observe(call, query, interactive, seen, *, all_requests=False, once=False):
     page = None
     previous = None
     last_state = "running"
@@ -517,7 +532,7 @@ def observe(call, query, interactive, seen, *, all_requests=False):
                 print(message, flush=True)
                 warned.add(flag)
         if view["verdict"] is not None or view.get("stopResolution") is not None:
-            finish(call, query, page)
+            finish(call, query, page, once=once)
             return None
         state = "stopping" if view["stopping"] else "paused" if view.get("paused") else "running"
         if state != last_state:
@@ -536,6 +551,12 @@ def observe(call, query, interactive, seen, *, all_requests=False):
             previous = active
         activations = {item["value"].get("id"): item["value"] for item in view["items"]
                        if item["kind"] == "activation"}
+        if once:
+            print("Révision", display(view["revision"]))
+            for work in activations.values():
+                if work.get("agent") and work["phase"] != "done":
+                    print("Agent", display(work["agent"]), "étape", display(work["step"]),
+                          "activation", display(work["id"]))
         blocked = None
         for request in humans["requests"]:
             if request["status"] != "open":
@@ -565,6 +586,8 @@ def observe(call, query, interactive, seen, *, all_requests=False):
             seen[request["id"]] = "open"
         if blocked:
             raise RuntimeError(blocked)
+        if once:
+            return None
         page = read_changes(call, query, page["cursor"], follow=True)
 
 
@@ -589,25 +612,61 @@ def check_current(call, query, request):
     raise RuntimeError("La demande a changé ou a pris fin. Aucune réponse envoyée.")
 
 
+def control(call, query, args):
+    # Un reçu identifie une commande, y compris si elle est rejouée.
+    # Seule une observation ultérieure établit l’état courant.
+    if args.action == "stop":
+        receipt = call("stop", systemStartId=query["systemStartId"], requestId=args.operation_id)
+        print("État de la demande d’arrêt", display(receipt))
+        return
+    if args.activation_id is None:
+        action = {"kind": "pauseRun" if args.action == "pause" else "resumeRun"}
+    else:
+        action = {"kind": "interruptWork" if args.action == "pause" else "resumeWork",
+                  "activationId": args.activation_id}
+    receipt = call("controlRun", input={"scope": query, "requestId": args.operation_id, "action": action})
+    print("Reçu de la commande", display(args.operation_id), display(receipt))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("action", choices=["start", "watch", "review"])
+    controls = ("pause", "resume", "stop")
+    parser.add_argument("action", choices=["start", "status", "watch", "review", *controls])
     parser.add_argument("request", help="identifiant stable de la demande de démarrage")
     parser.add_argument("--data", required=True, help="répertoire du serveur local")
     parser.add_argument("--host", default="argentic-host", help="chemin du binaire")
     parser.add_argument("--all-requests", action="store_true",
                         help="avec review, inclure les plans, les actions et les questions MCP texte")
+    parser.add_argument("--entry-file", help="avec start, fichier du message JSON d’entrée en UTF-8")
+    parser.add_argument("--operation-id", help="clé stable obligatoire pour pause, resume et stop. "
+                        "Chaque arrêt exige une clé unique pour tout le répertoire de données")
+    parser.add_argument("--activation-id", help="avec pause ou resume, cibler une activation de status")
     args = parser.parse_args()
     if args.all_requests and args.action != "review":
         parser.error("--all-requests s’utilise avec review")
+    if args.entry_file is not None and args.action != "start":
+        parser.error("--entry-file s’utilise avec start")
+    if args.action in controls:
+        if not args.operation_id or not args.operation_id.strip():
+            parser.error("Indiquez --operation-id pour cette commande.")
+    elif args.operation_id is not None:
+        parser.error("--operation-id s’utilise avec pause, resume ou stop")
+    if args.activation_id is not None and (
+        args.action not in ("pause", "resume") or not args.activation_id.strip()
+    ):
+        parser.error("--activation-id exige un identifiant non vide et la commande pause ou resume")
     with connection(args) as call:
         run = locate(call, args)
-    identity = run["receipt"]["identity"]
-    scope = {"source": run["source"], "systemStartId": identity["systemStartId"]}
-    query = {**scope, "snapshotId": identity["snapshotId"]}
-    print("Exécution", display(query), flush=True)
-    if args.action == "start":
-        return
+        identity = run["receipt"]["identity"]
+        scope = {"source": run["source"], "systemStartId": identity["systemStartId"]}
+        query = {**scope, "snapshotId": identity["snapshotId"]}
+        print("Exécution", display(query), flush=True)
+        if args.action in controls:
+            return control(call, query, args)
+        if args.action == "status":
+            return observe(call, query, False, {}, once=True)
+        if args.action == "start":
+            return
     seen = {}
     while True:
         with connection(args) as call:

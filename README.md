@@ -10,7 +10,7 @@ Argentic valide et exécute des workflows [AgSDL](https://github.com/Andrologic/
 
 Le cœur prend en charge les éditions AgSDL 0.3.0, 0.4.0, 0.5.0 et [0.7.0](docs/agsdl-070.md), ainsi que le prototype d’entrée de flow. Le [profil natif de l’hôte](crates/argentic-runtime/HOST.md#support-matrix) précise les formats et les capacités disponibles selon l’édition.
 
-Pour essayer Argentic, suivez le [guide de revue depuis le terminal](docs/revue-orchestree.md). Le premier exercice demande une décision humaine et fonctionne sans modèle. Le second confie une proposition à Claude Code, puis la fait relire en parallèle par Codex et OpenCode. Une personne peut accepter, clore la revue ou demander une nouvelle version.
+Pour essayer Argentic, suivez le [guide de revue depuis le terminal](docs/revue-orchestree.md). Le premier exercice associe des décisions humaines à une attente de cinq secondes, sans modèle. Le second confie une proposition à Claude Code, puis la fait relire en parallèle par Codex et OpenCode. Une personne peut accepter, clore la revue ou demander une nouvelle version.
 
 ## Choisir un harnais
 
@@ -31,6 +31,11 @@ Sur Unix, lancez l’hôte avec `--serve --stop-on-exit` pour qu’une fermeture
 terminal client laisse le workflow actif. Chaque client se connecte avec
 `argentic-host --connect --data DIR`. Tous les clients du même utilisateur
 ont les droits de l’opérateur. Réservez ce répertoire privé à l’hôte.
+
+Le [client Python](docs/revue-orchestree.md#piloter-une-exécution) permet de
+consulter l’état avec `status`, de suivre le travail avec `watch` et de
+répondre aux demandes avec `review`. Il propose aussi des commandes
+explicites de pause, de reprise et d’arrêt.
 
 - `capabilities` indique les harnais enregistrés et autorisés. `preflight` vérifie le workflow choisi.
 - `changes` lit l’état et les demandes humaines. `subscribe` reprend au dernier curseur enregistré. `--connect --follow` entretient l’abonnement.

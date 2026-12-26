@@ -3,6 +3,10 @@
 Le marqueur `agsdl-0.7.0` permet de différer la suite d’un chemin dans la
 même exécution. Le document ci-dessous propose une seconde vérification une
 minute après un premier accord. Le choix `cancel` termine le chemin immédiatement.
+La [variante exécutable](../crates/argentic-runtime/examples/fixtures/deux-verifications.json)
+utilise un délai de cinq secondes et laisse une heure pour chaque décision.
+Suivez le [guide du client](revue-orchestree.md#essayer-les-commandes-sans-modèle)
+pour l’essayer sans fournisseur.
 
 ```json
 {

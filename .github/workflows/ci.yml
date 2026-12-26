@@ -285,6 +285,7 @@ jobs:
           cargo_args=(--locked --all-targets)
           test_args=(--test-threads=1)
           if [[ "$RUNNER_OS" == Linux ]]; then
+            python3 -B tests/support/test_operate.py
             cargo_args+=(--features agsdl-engine-qa)
             # Run this test in the measurement step to expose its output.
             test_args+=(--skip idle_history_round_trips_provider_replay)

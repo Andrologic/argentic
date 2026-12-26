@@ -36,12 +36,14 @@ cat "$policy"
 printf 'Répertoire de données à utiliser dans le second terminal\n%s/data\n' "$demo"
 ```
 
-Après vérification, lancez le serveur avec le scénario à une approbation.
-Laissez ce premier terminal ouvert.
+Après vérification, lancez le serveur avec le [scénario à deux
+vérifications](../crates/argentic-runtime/examples/fixtures/deux-verifications.json).
+Le scénario utilise une attente AgSDL 0.7.0, qui exige une ouverture avec
+`--resume-after-restart`. Laissez ce premier terminal ouvert.
 
 ```sh
-"$host" --serve --stop-on-exit --data "$demo/data" \
-  --workspace "$demo/workspace" --source "$fixtures/human-only.json" \
+"$host" --serve --stop-on-exit --resume-after-restart --data "$demo/data" \
+  --workspace "$demo/workspace" --source "$fixtures/deux-verifications.json" \
   --policy "$policy" --approve-policy "$(shasum -a 256 "$policy" | cut -d ' ' -f 1)"
 ```
 
@@ -56,6 +58,7 @@ client() {
     --host "$PWD/target/debug/argentic-host" --data "$data" "$@"
 }
 client start essai-1
+client status essai-1
 client review essai-1
 ```
 
@@ -64,13 +67,63 @@ avec son emplacement. La commande `preflight` donne accès au rapport complet,
 qui peut contenir le document et les profils des harnais.
 
 Appuyez sur Entrée sans choisir pour vous détacher. Relancez
-`client review essai-1` et saisissez une des valeurs proposées, puis un
-commentaire. `client watch essai-1` suit l’activité sans répondre et affiche
-les décisions déjà prises à la fin. Après la fin de l’essai, fermez le serveur
-avec la commande suivante.
+`client review essai-1` puis saisissez `continue` et un commentaire éventuel.
+Après cinq secondes, acceptez ou refusez la seconde vérification avec
+`yes` ou `no`. Le premier choix `cancel` termine directement le chemin.
+`client watch essai-1` suit l’activité sans répondre. Pour fermer le serveur
+après vos essais, attendez que toutes les exécutions soient terminées, puis
+utilisez la commande suivante.
 
 ```sh
 printf '%s\n' '{"op":"quit","approved":[]}' | "$PWD/target/debug/argentic-host" --connect --data "$data"
+```
+
+## Piloter une exécution
+
+`status` affiche l’état courant puis quitte le client. Il ne soumet aucune
+réponse et ne suit pas les changements. `watch` reste en observation.
+Pour essayer les commandes suivantes, gardez le serveur précédent ouvert.
+
+```sh
+client start essai-2
+client pause essai-2 --operation-id essai-2-pause-1
+client status essai-2
+client resume essai-2 --operation-id essai-2-reprise-1
+client stop essai-2 --operation-id essai-2-arret
+client watch essai-2
+```
+
+Le deuxième argument identifie le démarrage. Chaque nouvelle commande
+de contrôle possède sa propre clé `--operation-id`. Si la connexion se
+coupe, répétez la même commande avec la même clé. Le reçu décrit la
+commande enregistrée. Consultez `status` pour savoir si elle a pris effet.
+Une pause déjà suivie d’une reprise ne sera pas rejouée une seconde fois.
+Après réouverture, certains contrôles exigent encore un superviseur actif.
+
+**Un arrêt porte sur toute l’exécution.** Attribuez à chaque arrêt une
+clé unique dans tout le répertoire de données, y compris après réouverture.
+L’état `requested` indique l’enregistrement de la demande. Attendez la
+confirmation dans `watch`. En cas de fin physique incertaine, consultez
+la [procédure de l’hôte](../crates/argentic-runtime/HOST.md#commands).
+
+Pour interrompre uniquement un agent, copiez dans `--activation-id`
+l’identifiant complet affiché par `status`. Avec cette option, `pause`
+envoie `interruptWork` et `resume` envoie `resumeWork`. Attendez l’état
+« suspendu » avant de reprendre. Les pauses nécessitent AgSDL 0.4.0
+ou une édition ultérieure prise en charge et des harnais compatibles.
+Claude Code, OpenCode et les exécutions avec serveurs MCP ne prennent pas
+en charge cette commande. Voir les [limites des contrôles](../crates/argentic-runtime/HOST.md#operator-controls-for-agsdl-040).
+
+Pour passer un message d’entrée, fournissez le JSON AgSDL en UTF-8.
+L’hôte conserve le texte exact, y compris les espaces et les fins de ligne.
+Un nouvel envoi de fichier avec la même clé de démarrage doit reproduire
+ce texte à l’identique. Pour consulter une exécution, seul son identifiant
+est nécessaire.
+
+```sh
+printf '%s\n' '{"resources":{"dossier":{"value":{"ville":"Lyon"}}}}' > "$data/entree-3.json"
+client start essai-3 --entry-file "$data/entree-3.json"
+client review essai-3
 ```
 
 ## Lancer la revue avec trois harnais
@@ -162,8 +215,7 @@ sans rien envoyer. Le client refuse les contenus illisibles et les contrats
 incompatibles. Cette option ne modifie ni les droits de l’agent ni les capacités de son
 harnais. Les [questions MCP d’un agent](../crates/argentic-runtime/HOST.md#remote-endpoints-and-codex-equipment)
 nécessitent notamment l’activation explicite de `with_agent_mcp_questions`
-par l’hôte embarqué. Pour une entrée de démarrage personnalisée, utilisez
-les [commandes du protocole](../crates/argentic-runtime/HOST.md#commands).
+par l’hôte embarqué.
 
 ## Reprendre l’observation
 
@@ -214,7 +266,9 @@ l’horloge est disponible. Un délai trop grand pour être affiché laisse
 les choix accessibles. La pause ne repousse pas cette échéance. La
 réponse peut être enregistrée immédiatement. Seule une commande explicite
 [`resumeRun`](../crates/argentic-runtime/HOST.md#commands) permet au
-workflow de poursuivre son chemin. Le client de revue ne l’envoie jamais.
+workflow de poursuivre son chemin. Utilisez `client resume` avec une
+nouvelle clé. Les commandes `watch`, `status` et `review` n’envoient jamais
+de demande de reprise.
 
 L’hôte vérifie une seule exécution à la fois. Si plusieurs clients demandent
 un rejeu au même instant, chacun peut réessayer la lecture cinq fois, avec

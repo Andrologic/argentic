@@ -4,7 +4,7 @@ import io
 import json
 import runpy
 import unittest
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -66,6 +66,51 @@ def snapshot(*requests, verdict=None):
     projection = {"items": [], "verdict": verdict, "stopping": False, "nextPage": None}
     humans = {"scope": SCOPE, "requests": requests, "nextPage": None}
     return {"cursor": "cursor", "snapshot": {"projection": projection, "humans": humans}}
+
+
+class OperatorCommands(unittest.TestCase):
+    def test_selecting_an_agent_never_falls_back_to_a_whole_run_control(self):
+        run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}
+        activation = '["run","work",0]'
+        for action, kind in (("pause", "interruptWork"), ("resume", "resumeWork")):
+            argv = ["operate.py", action, "demo", "--data", "data",
+                    "--operation-id", "id", "--activation-id", activation]
+            call = Mock(side_effect=[{"runs": [run]}, {"eventId": "operator-event"}])
+            with patch.dict(client.main.__globals__, connection=lambda args: nullcontext(call)):
+                with patch("sys.argv", argv), redirect_stdout(io.StringIO()):
+                    client.main()
+            call.assert_called_with("controlRun", input={
+                "scope": QUERY, "requestId": "id", "action": {"kind": kind, "activationId": activation}
+            })
+            self.assertEqual(call.call_count, 2)
+
+    def test_invalid_operation_flags_fail_before_opening_a_connection(self):
+        for flags in [
+            ["resume"], ["stop", "--operation-id", ""],
+            ["pause", "--activation-id", "", "--operation-id", "pause"],
+            ["stop", "--activation-id", "agent", "--operation-id", "stop"],
+            ["review", "--operation-id", "new"], ["status", "--all-requests"],
+            ["watch", "--entry-file", "message.json"],
+        ]:
+            argv = ["operate.py", flags[0], "demo", "--data", "data", *flags[1:]]
+            with patch("sys.argv", argv), patch("subprocess.Popen") as proxy:
+                with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    client.main()
+                proxy.assert_not_called()
+
+    def test_status_never_subscribes_or_prompts_even_during_an_unsettled_replay(self):
+        page = snapshot(pending("review"))
+        page["snapshot"]["projection"]["revision"] = "1"
+        terminal = snapshot(verdict="succeeded")
+        for state in ("running", "unsettled"):
+            totals = {"metrics": {"inputTokens": None, "outputTokens": None, "costNanoUsd": None}}
+            steps = [page] if state == "running" else [terminal, {"status": state}, terminal, {"totals": totals}]
+            call = Mock(side_effect=steps)
+            with self.subTest(state=state), redirect_stdout(io.StringIO()) as out, patch("builtins.input") as prompt:
+                client.observe(call, QUERY, False, {}, once=True)
+                self.assertIn("Décision en attente" if state == "running" else "unsettled", out.getvalue())
+                self.assertNotIn("subscribe", [item.args[0] for item in call.call_args_list])
+                prompt.assert_not_called()
 
 
 class HumanReview(unittest.TestCase):
