@@ -241,3 +241,110 @@ async fn concurrent_reservations_cannot_oversubscribe_nested_limits() {
         .expect("a grant notification was lost");
     assert!(queue.snapshot().runs.is_empty());
 }
+
+#[test]
+fn serving_an_independent_sibling_does_not_demote_skipped_starts() {
+    #[derive(Debug, Clone, Copy)]
+    enum Release {
+        BeforeTake,
+        DuringHandoff,
+        AfterRefresh,
+    }
+
+    fn exercise(overlap: bool, point: Release, blocked_first: bool) {
+        let limits = if overlap {
+            json!({"harnesses":{"x":1},"groups":{
+                "one":{"limit":1,"harnesses":["a","both"]},
+                "two":{"limit":1,"harnesses":["b","both"]},
+                "side":{"limit":1,"harnesses":["k"]}
+            }})
+        } else {
+            json!({"harnesses":{"x":1,"a":1,"k":1}})
+        };
+        let queue = scheduler(limits);
+        let a = queue.attach("a", None);
+        let b = queue.attach("b", None);
+        let run = queue.attach("mixed", None);
+        let mut regular = [(&a, "a", None), (&b, "b", None)];
+        let regular = &mut regular[..if overlap { 2 } else { 1 }];
+        let single = |r: &RunAdmission, name: &str| r.request(&[(name, name)], 1);
+        let mut mixed = vec![("head", if overlap { "both" } else { "a" }), ("side", "k")];
+        let blocker = queue.attach("unrelated", None);
+        let _busy = blocked_first.then(|| {
+            mixed.insert(0, ("blocked", "x"));
+            assert!(single(&blocker, "x").is_some());
+            blocker.take("x").unwrap()
+        });
+        for (other, name, slot) in regular.iter_mut() {
+            assert!(single(other, name).is_some());
+            *slot = Some(other.take(name).unwrap());
+        }
+        assert_eq!(run.request(&mixed, mixed.len()).as_deref(), Some("side"));
+        let mut side = run.take("side").unwrap();
+        assert!(run.request(&mixed, mixed.len()).is_none());
+        for (other, name, _) in regular.iter() {
+            assert!(single(other, name).is_none());
+        }
+
+        // Grant another independent sibling before each regular release.
+        // Vary the release point across the sibling's reservation and handoff.
+        for _ in 0..4 {
+            for (other, name, slot) in regular.iter_mut() {
+                drop(side);
+                if matches!(point, Release::BeforeTake) {
+                    drop(slot.take());
+                }
+                side = run.take("side").unwrap();
+                if matches!(point, Release::DuringHandoff) {
+                    drop(slot.take());
+                }
+                run.request(&mixed, mixed.len());
+                if matches!(point, Release::AfterRefresh) {
+                    drop(slot.take());
+                }
+                if queue.snapshot().runs["mixed"].active == 2 {
+                    let _head = run.take("head").unwrap();
+                    return;
+                }
+                if single(other, name).is_some() {
+                    *slot = Some(other.take(name).unwrap());
+                    assert!(single(other, name).is_none());
+                }
+            }
+        }
+        panic!("recurring sibling starved the head at {point:?}, overlap={overlap}, earlier={blocked_first}");
+    }
+    for overlap in [false, true] {
+        for point in [
+            Release::BeforeTake,
+            Release::DuringHandoff,
+            Release::AfterRefresh,
+        ] {
+            exercise(overlap, point, false);
+            exercise(overlap, point, true);
+        }
+    }
+}
+
+#[test]
+fn rechecking_the_local_budget_ends_temporary_head_priority() {
+    let queue = scheduler(json!({"harnesses":{"a":1}}));
+    let active = queue.attach("active", None);
+    let limited = queue.attach("limited", NonZeroU32::new(1));
+    let other = queue.attach("other", None);
+    let head = [("head", "a")];
+    assert!(active.request(&head, 1).is_some());
+    let slot = active.take("head").unwrap();
+    assert_eq!(
+        limited.request(&[head[0], ("side", "b")], 2).as_deref(),
+        Some("side")
+    );
+    let _side = limited.take("side").unwrap();
+    assert!(other.request(&head, 1).is_none());
+    drop(slot);
+    assert_eq!(queue.snapshot().runs["other"].waiting, 1);
+    // The sibling has now occupied the only local slot. Other runs can use
+    // the contested harness immediately, without a new external wake.
+    assert!(limited.request(&head, 0).is_none());
+    assert_eq!(queue.snapshot().runs["other"].active, 1);
+}

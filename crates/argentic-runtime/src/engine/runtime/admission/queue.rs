@@ -11,8 +11,18 @@ use std::{
 struct Turn {
     run: Arc<Run>,
     requests: Vec<Candidate>,
-    available: usize,
+    prefix_len: usize,
     grant: Option<Candidate>,
+    rank: u64,
+    // These are the requests we already skipped in durable order. A grant
+    // rotates this run, but preserves the ages of all preceding requests.
+    skipped: Vec<Skipped>,
+    sibling_handoff: bool,
+}
+
+struct Skipped {
+    effect: String,
+    rank: u64,
     contended: BTreeSet<Scope>,
 }
 
@@ -23,6 +33,7 @@ pub(super) struct Queue {
     usage: AgentCapacity,
     turns: Vec<Turn>,
     last: Weak<Run>,
+    next_rank: u64,
 }
 
 impl Queue {
@@ -67,11 +78,16 @@ impl Queue {
         self.turns.iter().position(|t| Arc::ptr_eq(&t.run, run))
     }
 
+    fn new_rank(&mut self) -> u64 {
+        self.next_rank += 1;
+        self.next_rank
+    }
+
     pub(super) fn offer(
         &mut self,
         run: &Arc<Run>,
         requests: Vec<Candidate>,
-        available: usize,
+        prefix_len: usize,
     ) -> Option<String> {
         if requests.is_empty() {
             self.withdraw(run);
@@ -81,7 +97,7 @@ impl Queue {
             Some(i) => {
                 let turn = &mut self.turns[i];
                 if let Some(grant) = turn.grant.take() {
-                    if requests[..available]
+                    if requests[..prefix_len]
                         .iter()
                         .any(|r| r.effect == grant.effect)
                     {
@@ -90,20 +106,28 @@ impl Queue {
                         self.usage.release(run, &grant.resources);
                     }
                 }
-                if turn.requests[0].effect != requests[0].effect {
-                    turn.contended.clear();
-                }
+                // Reconcile by effect identity. A withdrawn or no-longer
+                // eligible Start cannot transfer its priority to a new one.
+                let mut old = std::mem::take(&mut turn.skipped).into_iter();
+                turn.skipped = requests
+                    .iter()
+                    .map_while(|r| old.find(|s| s.effect == r.effect))
+                    .collect();
                 turn.requests = requests;
-                turn.available = available;
+                turn.prefix_len = prefix_len;
+                turn.sibling_handoff = turn.grant.is_some() && !turn.skipped.is_empty();
                 i
             }
             None => {
+                let rank = self.new_rank();
                 self.turns.push(Turn {
                     run: run.clone(),
                     requests,
-                    available,
+                    prefix_len,
                     grant: None,
-                    contended: BTreeSet::new(),
+                    rank,
+                    sibling_handoff: false,
+                    skipped: Vec::new(),
                 });
                 self.turns.len() - 1
             }
@@ -128,16 +152,14 @@ impl Queue {
         {
             return Err(missing());
         }
-        let mut turn = self.turns.remove(index);
+        let mut turn = self.turns.swap_remove(index);
         let grant = turn.grant.take().ok_or_else(missing)?;
-        if turn.requests[0].effect == effect {
-            turn.contended.clear();
-        }
+        turn.rank = self.new_rank();
         turn.requests.retain(|r| r.effect != effect);
         if !turn.requests.is_empty() {
             // Revalidate the local budget and durable outbox before allowing
             // this run another turn. Retain the remainder for reporting.
-            turn.available = 0;
+            turn.prefix_len = 0;
             self.turns.push(turn);
         }
         Ok(grant)
@@ -145,10 +167,10 @@ impl Queue {
 
     pub(super) fn withdraw(&mut self, run: &Arc<Run>) {
         if let Some(i) = self.position(run) {
-            let turn = self.turns.remove(i);
+            let turn = self.turns.swap_remove(i);
             if let Some(grant) = turn.grant {
                 self.retire(run, &grant.resources, false);
-            } else if !turn.contended.is_empty() {
+            } else if !turn.skipped.is_empty() {
                 self.allocate(None);
             }
         }
@@ -165,63 +187,112 @@ impl Queue {
     }
 
     fn allocate(&mut self, caller: Option<usize>) {
-        // Give other runs first refusal even when the previous winner
-        // re-queued before a new contender arrived. No task waits here.
+        if self.usage.global.full() {
+            return;
+        }
+        // A run has a single grant, but an independent sibling may have
+        // overtaken one or more requests. Consider each contiguous range at
+        // its original position. Only the new turn rotates behind newcomers.
+        let mut order = Vec::with_capacity(self.turns.len());
+        let last = self.last.upgrade();
+        for (index, turn) in self.turns.iter().enumerate() {
+            let end = if turn.sibling_handoff {
+                // Keep priority across grant, take, and reinspection, without
+                // authorizing a second Start against a stale local budget.
+                turn.skipped.len()
+            } else if turn.grant.is_some() {
+                continue;
+            } else {
+                turn.prefix_len
+            };
+            let mut start = 0;
+            while start < end {
+                let rank = turn.skipped.get(start).map_or(turn.rank, |s| s.rank);
+                let next = if rank == turn.rank {
+                    end
+                } else {
+                    turn.skipped.partition_point(|s| s.rank <= rank).min(end)
+                };
+                let recent = rank == turn.rank
+                    && !turn.sibling_handoff
+                    && last.as_ref().is_some_and(|r| Arc::ptr_eq(r, &turn.run));
+                order.push(((recent, rank), index, start..next, turn.sibling_handoff));
+                start = next;
+            }
+        }
+        order.sort_unstable_by_key(|(rank, ..)| *rank);
         let mut priority = BTreeSet::new();
-        let last = self.last.upgrade().and_then(|run| self.position(&run));
-        for index in (0..self.turns.len())
-            .filter(|i| Some(*i) != last)
-            .chain(last)
-        {
+        for (_, index, range, hold) in order {
             if self.usage.global.full() {
                 break;
             }
             let turn = &mut self.turns[index];
-            if turn.grant.is_some() || turn.available == 0 {
+            if turn.grant.is_some() && !hold {
                 continue;
             }
-            turn.protect_contended_slot(&self.usage, &self.limits, &mut priority);
-            let Some(request) = turn.requests[..turn.available]
-                .iter()
-                .find(|r| self.usage.available(&r.resources, &priority))
-            else {
-                continue;
-            };
-            self.usage
-                .adjust(&turn.run, &request.resources, |c| c.active += 1);
-            turn.grant = Some(request.clone());
-            self.last = Arc::downgrade(&turn.run);
-            if Some(index) != caller {
-                // Stored permit covers the gap between inspection and select.
-                turn.run.wake.notify_one();
+            for i in range {
+                let request = &turn.requests[i];
+                if !hold && self.usage.available(&request.resources, &priority) {
+                    self.usage
+                        .adjust(&turn.run, &request.resources, |c| c.active += 1);
+                    turn.skipped.truncate(i);
+                    turn.sibling_handoff = i > 0;
+                    turn.grant = Some(request.clone());
+                    self.last = Arc::downgrade(&turn.run);
+                    if Some(index) != caller {
+                        // Stored permit covers the gap between inspection and select.
+                        turn.run.wake.notify_one();
+                    }
+                    break;
+                }
+                if turn.skipped.len() == i {
+                    turn.skipped.push(Skipped {
+                        effect: request.effect.clone(),
+                        rank: turn.rank,
+                        contended: BTreeSet::new(),
+                    });
+                }
+                turn.skipped[i].protect_contended_slot(
+                    &request.resources,
+                    &self.usage,
+                    &self.limits,
+                    &mut priority,
+                    hold,
+                );
             }
         }
     }
 }
 
-impl Turn {
+impl Skipped {
     /// A job requiring two overlapping pools can otherwise starve when
-    /// releases alternate. Once the head has actually waited for a pool,
-    /// protect its last free slot while a different pool is still full.
-    /// No slot needs protection in a superset (including the global limit):
-    /// releasing its narrower blocker will free both in the same operation.
+    /// releases alternate. Once it has actually waited for a pool, protect
+    /// its last free slot while a different pool is still full. No protection
+    /// is needed in a superset (including the global limit): releasing its
+    /// narrower blocker will free both in the same operation.
     fn protect_contended_slot(
         &mut self,
+        resources: &Resources,
         usage: &AgentCapacity,
         limits: &AgentLimits,
         priority: &mut BTreeSet<Scope>,
+        hold: bool,
     ) {
-        let scopes = &self.requests[0].resources.scopes;
-        if scopes.len() < 2 {
+        let scopes = &resources.scopes;
+        if scopes.len() < 2 && !hold {
             return;
         }
         let full: Vec<_> = scopes.iter().filter(|s| usage.count(s).full()).collect();
-        if full.is_empty()
-            || full.iter().any(|scope| {
-                let count = usage.count(scope);
-                count.uncertain == count.active
-            })
-        {
+        if full.is_empty() {
+            if hold {
+                priority.extend(scopes.iter().cloned());
+            }
+            return;
+        }
+        if full.iter().any(|scope| {
+            let count = usage.count(scope);
+            count.uncertain == count.active
+        }) {
             return;
         }
         for previous in &self.contended {

@@ -61,8 +61,12 @@ Une exécution garde un seul tour dans la file, quel que soit le nombre de
 branches ouvertes. À chaque tour, le superviseur prend le premier départ
 admissible dans l’ordre du journal. Un départ qui attend une place reste
 dans la file SQLite avec son identité et son instance d’origine. Un autre
-harnais disponible peut passer. Le superviseur conserve également les
-messages adressés à une instance dont le départ attend encore.
+harnais disponible peut passer. Si une branche indépendante démarre
+entre-temps, chaque branche qui attendait avant elle conserve son
+ancienneté, même si la place attendue se libère pendant la préparation
+de l’autre branche.
+Le superviseur conserve également les messages adressés à une instance
+dont le départ attend encore.
 
 Quand deux groupes se recouvrent, leurs places peuvent se libérer en
 alternance. Si le premier départ attend déjà les deux groupes, la file
