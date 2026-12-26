@@ -274,8 +274,9 @@ async fn operator_schedule_stop_between_start_selection_and_claim() {
             &["supervisor.host.selected", "call.reserved", "call.claim"],
         ),
     ];
-    // Compose and join run inside the reducer and never emit a Start. Check
-    // all published editions so new step types and call variants require a schedule.
+    // Compose, join and wait never emit a claimable Start. The wait suite
+    // exercises Stop at the Wake boundary and while the host is offline.
+    // Any new physical step type or call variant still requires a schedule.
     for contract in argentic_core::SUPPORTED_CONTRACTS {
         if *contract == argentic_core::RUN_INPUT_PROTOTYPE {
             continue;
@@ -291,6 +292,7 @@ async fn operator_schedule_stop_between_start_selection_and_claim() {
         {
             match kind.as_str().unwrap() {
                 "compose" | "join" => (),
+                "wait" if *contract == argentic_core::AGSDL_070 => (),
                 "call" => {
                     kinds.extend(defs["callStep"]["oneOf"].as_array().unwrap().iter().map(
                         |variant| format!("call.{}", variant["required"][0].as_str().unwrap()),
