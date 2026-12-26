@@ -798,7 +798,20 @@ mod waits {
     }
 
     async fn review() -> (tempfile::TempDir, Host, FlowIdentity030, HumanSubmission) {
-        let document = json!({
+        let (temp, host, id, answer, _) = review_with_deadline(false).await;
+        (temp, host, id, answer)
+    }
+
+    async fn review_with_deadline(
+        expires: bool,
+    ) -> (
+        tempfile::TempDir,
+        Host,
+        FlowIdentity030,
+        HumanSubmission,
+        Option<Arc<crate::engine::runtime::clock::VirtualClock030>>,
+    ) {
+        let mut document = json!({
             "contract":"agsdl-0.7.0","id":"cross-approval","agents":{},
             "flow":{"entry":"root","steps":{
                 "root":{"type":"approval","title":"Root","next":{"yes":["left","right"]}},
@@ -807,11 +820,23 @@ mod waits {
                 "gather":{"type":"join"}
             }}
         });
+        if expires {
+            document["flow"]["steps"] = json!({
+                "root":{"type":"approval","title":"Root","timeoutMs":480,"next":{"yes":"left"},"onError":"delay"},
+                "delay":{"type":"wait","durationMs":100,"next":"left"},
+                "left":{"type":"approval","title":"Left","next":{"yes":[]}}
+            });
+        }
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("workspace")).unwrap();
         std::fs::write(temp.path().join("policy.json"), POLICY).unwrap();
         std::fs::write(temp.path().join("source.json"), document.to_string()).unwrap();
         let host = open_review(&temp).await;
+        let clock = if expires {
+            Some(host.engine.flow030().humans.virtual_clock().await.unwrap())
+        } else {
+            None
+        };
         let start = host
             .start(
                 "start".into(),
@@ -845,7 +870,7 @@ mod waits {
         })
         .await
         .unwrap();
-        (temp, host, id, submit(&scope, root, "first"))
+        (temp, host, id, submit(&scope, root, "first"), clock)
     }
 
     async fn crash_before_clock_ack(damaged: bool) {
@@ -935,15 +960,29 @@ mod waits {
 
     #[tokio::test]
     async fn restart_after_resume_only_continues_an_unclaimed_route() {
+        crash_after_resume(false).await;
+    }
+
+    #[tokio::test]
+    async fn restart_after_resume_of_an_expired_approval_requires_the_exact_failure_origin() {
+        crash_after_resume(true).await;
+    }
+
+    async fn crash_after_resume(expires: bool) {
         for (attested, damaged) in [(false, false), (true, false), (true, true)] {
-            let (temp, host, id, answer) = review().await;
+            let (temp, host, id, answer, clock) = review_with_deadline(expires).await;
             let scope = answer.scope.clone();
             host.control_run(operator(&id, &scope, OperatorAction::PauseRun))
                 .await
                 .unwrap();
             let runtime = host.engine.flow030();
             let ack = runtime.install_nth_operator_test_hook("clock.reserved", 2);
-            host.submit_person(answer).await.unwrap();
+            if let Some(clock) = clock {
+                clock.advance_to(480).unwrap();
+                runtime.supervisors.wake(&id.system_start_id);
+            } else {
+                host.submit_person(answer).await.unwrap();
+            }
             timeout(Duration::from_secs(10), ack.reached())
                 .await
                 .unwrap();
@@ -1013,7 +1052,13 @@ mod waits {
                     .unwrap();
                 tx.commit().await.unwrap();
             }
-            if damaged {
+            if damaged && expires {
+                let changed = sqlx::query(
+                    "UPDATE engine_flow030_outbox SET effect_json=json_set(effect_json,'$.kind.originEventId','not-the-terminal')
+                     WHERE effect_json ->> '$.kind.kind'='failure' AND status='pending'"
+                ).execute(&host.pool).await.unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+            } else if damaged {
                 // A receipt contradicts the pending flag. Reusing the
                 // preparation here could repeat a previously committed job.
                 let recorded = sqlx::query(

@@ -10,7 +10,7 @@ use crate::persistence::{
     flow_store030::{self, Apply030},
     Result,
 };
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 use std::time::Duration;
 
 fn next(state: &FlowState030) -> Option<(&str, u64)> {
@@ -141,27 +141,30 @@ pub(crate) async fn emitted_by_resume(
     reference: &super::PrepareRef030,
     producer: &super::Producer030,
 ) -> flow_store030::StoreResult<bool> {
-    if reference.route.kind != "normal"
-        || !matches!(producer.kind.as_str(), "agent" | "approval")
+    if !matches!(producer.kind.as_str(), "agent" | "approval")
         || reference.activation_id != producer.activation_id
         || Some(&reference.route.source) != producer.step.as_ref()
     {
         return Ok(false);
     }
     let id = &reference.identity;
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT o.effect_json, e.event_id, e.event_json, e.receipt_json
+    let rows = sqlx::query(
+        "SELECT o.effect_json,e.event_id,e.event_json,e.receipt_json,
+                t.event_id AS origin,t.event_json AS terminal,f.effect_json AS failure
          FROM engine_flow030_outbox o JOIN engine_flow030_events e USING(system_id,invocation_id,event_id)
-         JOIN engine_flow030_runs f USING(system_id,invocation_id)
+         JOIN engine_flow030_runs run USING(system_id,invocation_id)
          JOIN engine_flow030_events t ON t.system_id=e.system_id AND t.invocation_id=e.invocation_id
            AND t.rowid < e.rowid AND t.receipt_json IS NOT NULL AND t.diagnostic_json IS NULL
            AND t.event_json ->> '$.kind.WorkResult.work.activationId'=?4
-           AND t.event_json ->> '$.kind.WorkResult.result.Completed.output_json'=?5
            AND t.event_json ->> '$.kind.WorkResult.physical.descendants_joined'=1
            AND t.event_json ->> '$.kind.WorkResult.physical.native_receipt_id'<>''
+         LEFT JOIN engine_flow030_outbox f ON f.system_id=e.system_id AND f.invocation_id=e.invocation_id
+           AND f.event_id=e.event_id AND f.effect_json ->> '$.kind.kind'='failure'
+           AND f.effect_json ->> '$.kind.originEventId'=t.event_id
+           AND f.effect_json ->> '$.kind.activationId'=?4 AND f.status IN ('pending','settled')
          WHERE o.system_id=?1 AND o.invocation_id=?2 AND e.receipt_json IS NOT NULL
            AND e.event_id LIKE 'operator:%' AND e.diagnostic_json IS NULL
-           AND f.plan_json ->> '$.versions.contract'=?6
+           AND run.plan_json ->> '$.versions.contract'=?5
            AND o.effect_json ->> '$.kind.reference.prepareId'=?3
            AND EXISTS(SELECT 1 FROM engine_flow030_events p WHERE p.system_id=?1 AND p.invocation_id=?2
                AND p.rowid<t.rowid AND p.receipt_json IS NOT NULL AND p.diagnostic_json IS NULL
@@ -175,25 +178,55 @@ pub(crate) async fn emitted_by_resume(
     .bind(&id.flow_invocation_id)
     .bind(&reference.prepare_id)
     .bind(&producer.activation_id)
-    .bind(&producer.output_json)
     .bind(argentic_core::AGSDL_070)
     .fetch_all(&mut *db)
     .await?;
-    let [(effect, event_id, raw, receipt)] = rows.as_slice() else {
+    let [row] = rows.as_slice() else {
         return Ok(false);
     };
-    let effect: super::FlowEffect030 = serde_json::from_str(effect)?;
-    let receipt: super::FlowReceipt030 = serde_json::from_str(receipt)?;
-    let event = argentic_core::durable_json::value(raw)?;
-    Ok(event_id.strip_prefix("operator:").is_some_and(|digest| {
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    }) && event["identity"] == serde_json::to_value(id)?
-        && event["eventId"] == *event_id
+    let effect: super::FlowEffect030 = serde_json::from_str(row.try_get("effect_json")?)?;
+    let receipt: super::FlowReceipt030 = serde_json::from_str(row.try_get("receipt_json")?)?;
+    let event_id: &str = row.try_get("event_id")?;
+    let event = argentic_core::durable_json::value(row.try_get("event_json")?)?;
+    let terminal = argentic_core::durable_json::value(row.try_get("terminal")?)?;
+    let origin: &str = row.try_get("origin")?;
+    if terminal["identity"] != serde_json::to_value(id)? || terminal["eventId"] != origin {
+        return Ok(false);
+    }
+    let result = &terminal["kind"]["WorkResult"]["result"];
+    let failure = row.try_get::<Option<&str>, _>("failure")?;
+    let matches_result = match (reference.route.kind.as_str(), failure) {
+        ("normal", None) => result["Completed"]["output_json"] == producer.output_json,
+        ("error", Some(raw)) if producer.kind == "approval" && reference.route.key.is_none() => {
+            // The broker's only failed approval is an expired deadline.
+            // Its native resolution and the owner clock are also replayed
+            // by the host. The error notification may already be settled.
+            let error = crate::persistence::flow030::Failure030::new("APPROVAL_TIMEOUT");
+            let failure: super::FlowEffect030 = serde_json::from_str(raw)?;
+            result == &serde_json::json!({"Failed":{"error":error}})
+                && argentic_core::durable_json::value(&producer.output_json)?
+                    == serde_json::json!({"error":error})
+                && failure.identity == *id
+                && failure.revision == receipt.revision
+                && receipt.effect_ids.contains(&failure.id)
+                && matches!(failure.kind, super::FlowEffectKind030::Failure {
+                    activation_id,step,error: recorded,origin_event_id:Some(source),..
+                } if source == origin && activation_id == producer.activation_id
+                    && step == producer.step && recorded == error)
+        }
+        _ => false,
+    };
+    Ok(matches_result
+        && event_id.strip_prefix("operator:").is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        })
+        && event["identity"] == serde_json::to_value(id)?
+        && event["eventId"] == event_id
         && event["kind"] == serde_json::json!({"Operator":"ResumeRun"})
-        && receipt.event_id == *event_id
+        && receipt.event_id == event_id
         && receipt.effect_ids.contains(&effect.id)
         && receipt.revision == effect.revision
         && reference.revision == effect.revision

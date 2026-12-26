@@ -55,7 +55,7 @@ de reprendre la main. Il ne présente pas une seconde fois la demande.
 Lorsque la décision mène à une nouvelle attente, son délai commence
 après `resumeRun`, à l’entrée dans l’étape `wait`.
 
-Si l’agent termine pendant la pause, la reprise conserve son résultat
+Si l’agent réussit pendant la pause, la reprise conserve son résultat
 lorsque le reçu confirme la fin physique de son dernier travail et que
 l’historique complet de sa conversation est disponible. La préparation
 de la route vérifie le reçu du propriétaire qui a effectué le travail.
@@ -75,6 +75,13 @@ contrôle son propriétaire. Il refuse de réutiliser cette opération en
 présence d’une remise, d’une réservation d’appel ou d’un reçu de préparation.
 Une nouvelle commande de reprise portant le même identifiant retrouve le
 reçu initial.
+
+Une expiration d’approbation pendant la pause peut aussi déclencher une
+route `onError` après la reprise. Dans ce cas, l’hôte vérifie que le journal
+de l’horloge, la décision `APPROVAL_TIMEOUT`, la fin du travail et l’effet
+`failure` désignent la même demande. La reprise reste impossible si une
+preuve manque, si un effet externe est incertain ou si l’agent a échoué
+sans enregistrer un historique complet.
 
 ## Reprendre après une coupure
 
