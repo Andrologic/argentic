@@ -70,12 +70,18 @@ fn index_rows(
     Ok(indexed)
 }
 
-fn compact_output(
-    segment: &clock_journal030::Segment,
+fn clock_output(
+    segment: Option<&clock_journal030::Segment>,
     ticket: &crate::agsdl_host_clock030::HostClockInput030,
 ) -> Result<crate::agsdl_host_clock030::HostClockOutput030> {
-    let job = segment.job(ticket).map_err(|e| e.message)?;
-    let raw = clock_journal030::evaluate(&job.to_string()).map_err(|e| e.message)?;
+    let raw = if let Some(segment) = segment {
+        let job = segment.job(ticket).map_err(|e| e.message)?;
+        clock_journal030::evaluate(&job.to_string())
+    } else {
+        // A pre-checkpoint ticket carries the whole clock prefix.
+        crate::calculation::route(&json!({"operation":"humanClock","input":ticket}).to_string())
+    }
+    .map_err(|e| e.message)?;
     let response: Value = argentic_core::durable_json::value(&raw)?;
     Ok(serde_json::from_str(
         response["resultJson"]
@@ -170,7 +176,7 @@ pub(super) async fn verify(
     recovery: Option<RecoveryApprovals<'_>>,
 ) -> Result<HumanProjection030> {
     let id = &state.identity;
-    let active = recovery.and_then(|scope| scope.active);
+    let active = recovery.map(|scope| scope.active);
     let mut openings = BTreeMap::new();
     let mut document = None;
     let mut host_budget_calls = std::collections::BTreeSet::new();
@@ -231,7 +237,7 @@ pub(super) async fn verify(
     let request_rows=sqlx::query("SELECT * FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? ORDER BY rowid").bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *db).await?;
     let request_rows = index_rows(request_rows, "request_id")?;
     if active.is_some() {
-        // Every external-profile handoff has a native clock, including
+        // Every standalone handoff has a native clock, including
         // agents without an authored timeout. A missing row cannot turn
         // a completed attempt into an apparently empty work history.
         let matching: i64 = sqlx::query_scalar(
@@ -876,10 +882,9 @@ pub(super) async fn verify(
             // its native serialization, before accepting an undecided tail.
             let expected = if let Some(scope) = recovery {
                 require(
-                    compact
-                        && !state.stopping
+                    !state.stopping
                         && state.verdict.is_none()
-                        && plan.versions.contract == argentic_core::AGSDL_070
+                        && argentic_core::uses_040_flow(&plan.versions.contract)
                         && native_owner.try_get::<&str, _>("status")? == "live"
                         && !interrupted
                         && stop.is_none(),
@@ -897,7 +902,7 @@ pub(super) async fn verify(
                         )?;
                         json!({"kind":"ack","requestId":request})
                     }
-                    "tick" if paused => json!({"kind":"tick"}),
+                    "tick" => json!({"kind":"tick"}),
                     "approval" | "approvalAnswer" => {
                         undelivered_ticket(kind, event, &openings, &requests, &submissions)?
                     }
@@ -935,7 +940,7 @@ pub(super) async fn verify(
                 )?;
                 // Read-only. Only the adopting broker can finish a live ticket.
                 // A terminal acknowledgment is never applied by verification.
-                let output = compact_output(&segment, &ticket)?;
+                let output = clock_output(compact.then_some(&segment), &ticket)?;
                 let receipt = argentic_core::durable_json::value(&output.receipt_json)?;
                 validate_projection(
                     works.clone(),
@@ -944,7 +949,7 @@ pub(super) async fn verify(
                     observed,
                     &envelope,
                     &receipt,
-                    true,
+                    compact,
                 )?;
                 true
             } else {
@@ -989,7 +994,7 @@ pub(super) async fn verify(
                 index_rows.get(index) == Some(&((index + 1) as i64, ticket.event_id.clone())),
                 "Clock event index differs",
             )?;
-            let recomputed = compact_output(&segment, &ticket)?;
+            let recomputed = clock_output(Some(&segment), &ticket)?;
             let (recomputed, _) = segment.seal(&ticket, recomputed).map_err(|e| e.message)?;
             require(
                 recomputed.receipt_json == output["receiptJson"]

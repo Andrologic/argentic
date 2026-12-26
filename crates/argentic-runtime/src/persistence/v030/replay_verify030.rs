@@ -428,9 +428,8 @@ pub(crate) async fn verify_human_path030(
     result
 }
 
-// The adoption transaction must validate all retained work before changing
-// owners. Pending human clock tickets are reconciled by the new owner, so
-// the offline human projection cannot be required at this point.
+// Validate the work prefix alone. Standalone adoption additionally checks
+// the clock and pending deliveries with restart_history_with_clocks.
 pub(crate) async fn restart_history_matches(
     db: &mut SqliteConnection,
     id: &FlowIdentity030,
@@ -449,19 +448,19 @@ pub(crate) async fn restart_history_matches(
 #[derive(Clone, Copy)]
 struct RecoveryApprovals<'a> {
     paused: &'a BTreeSet<String>,
-    // Only the external 0.7 wait profile reconciles an unfinished opening
-    // or an undelivered answer. Each entry is an authenticated inert Start.
-    active: Option<&'a BTreeMap<String, String>>,
+    // Each entry is an authenticated inert Start. Only those visits may
+    // still have an unfinished opening or an undelivered answer.
+    active: &'a BTreeMap<String, String>,
 }
 
-/// A paused Result or discarded external instance must prove its human
-/// and clock journals as well as work. A private adoption check may
-/// reconcile one exact native reservation without completing it.
+/// Check all three journals before transferring a standalone run. The
+/// adoption transaction can prove one exact native reservation without
+/// completing it. The adopting broker alone can finish a live ticket.
 pub(crate) async fn restart_history_with_clocks(
     db: &mut SqliteConnection,
     id: &FlowIdentity030,
     paused: &BTreeSet<String>,
-    active: Option<&BTreeMap<String, String>>,
+    active: &BTreeMap<String, String>,
 ) -> crate::persistence::Result<bool> {
     match verify_with_approval_tail(
         db,

@@ -251,20 +251,15 @@ impl Host {
                 Err(error) if error.code == "STORAGE" => return Err(error),
                 Err(_) => return Ok(None),
             };
-        // Even an approval before the first handoff depends on the captured entry.
-        // Preserve storage errors from the eligibility queries before replay.
-        let verified = if deferred.is_empty() && external.is_empty() {
-            crate::persistence::replay_verify030::restart_history_matches(db, &state.identity)
-                .await?
-        } else {
-            crate::persistence::replay_verify030::restart_history_with_clocks(
-                db,
-                &state.identity,
-                &deferred.approvals,
-                (!external.is_empty()).then_some(approvals),
-            )
-            .await?
-        };
+        // The entire clock prefix must agree before the owner can change.
+        // Even idle workflows can depend on a previously consumed approval.
+        let verified = crate::persistence::replay_verify030::restart_history_with_clocks(
+            db,
+            &state.identity,
+            &deferred.approvals,
+            approvals,
+        )
+        .await?;
         if !verified {
             return Ok(None);
         }

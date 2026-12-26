@@ -253,39 +253,6 @@ async fn changed_cli_installation_or_profile_cannot_adopt_a_wait() {
     }
 }
 
-// These mutations run on isolated synthetic fixtures. Restore each trigger
-// before opening the host to make recovery check the data, not a schema change.
-async fn corrupt(root: &Path, trigger: Option<&str>, mutation: &'static str) {
-    let mut db = fixture_connection(root).await;
-    let restore = if let Some(name) = trigger {
-        let sql: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE name=?")
-            .bind(name)
-            .fetch_one(&mut db)
-            .await
-            .unwrap();
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {name}")))
-            .execute(&mut db)
-            .await
-            .unwrap();
-        Some(sql)
-    } else {
-        None
-    };
-    let affected = sqlx::query(mutation)
-        .execute(&mut db)
-        .await
-        .unwrap()
-        .rows_affected();
-    assert_eq!(affected, 1, "{mutation}");
-    if let Some(sql) = restore {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .execute(&mut db)
-            .await
-            .unwrap();
-    }
-    db.close().await.unwrap();
-}
-
 #[tokio::test]
 async fn incomplete_or_misbound_external_receipts_prevent_any_adoption() {
     let cases = [

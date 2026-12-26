@@ -2028,17 +2028,18 @@ private session checkpoints. Rust hosts can also retain them in advance with
 
 Before transferring ownership, the host checks each activation's admission,
 permissions, settled handoff and accepted result with joined descendants.
-In the same transaction, it replays the flow even when the approval precedes
-all agent work. Replay checks the entry message against the Start capture
-and verifies all retained work decisions, including earlier activations whose
-conversation payloads have been retired. A missing journal or a divergent
-receipt prevents adoption. A long history
+In the same transaction, it replays the flow and the human clock, even
+when the approval precedes all agent work. Replay checks the entry message
+against the Start capture, the timing and delivery of past decisions and
+the evidence for activations whose conversation payloads have been retired.
+A missing journal or a divergent receipt prevents adoption. A long history
 can delay readiness. The host holds the exclusive host lock throughout
 startup, but defers acquiring the SQLite writer until the first ownership
 change. If another connection commits during replay, SQLite refuses to
 promote the stale snapshot. Opening fails with `STORAGE` and that run keeps
-its previous owner. Pending human clock tickets are reconciled separately
-after the transfer.
+its previous owner. If a final clock ticket is pending, the host checks
+the exact reservation and computes its outcome without committing it.
+Only the new owner can finish the pending operation after transfer.
 Each use of the continuous Argentic instance must have ended before the
 next started. Only native approval waiters may still have active handoffs.
 The host checks the captured Argentic harness version,

@@ -566,6 +566,41 @@ async fn fixture_connection(root: &Path) -> SqliteConnection {
     .unwrap()
 }
 
+// These mutations run on isolated synthetic fixtures. Restore each trigger
+// before opening the host to make recovery check the data, not a schema change.
+async fn corrupt(root: &Path, trigger: Option<&str>, mutation: &'static str) {
+    let mut db = fixture_connection(root).await;
+    let mut tx = db.begin().await.unwrap();
+    let restore = if let Some(name) = trigger {
+        let sql: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE name=?")
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {name}")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        Some(sql)
+    } else {
+        None
+    };
+    let affected = sqlx::query(mutation)
+        .execute(&mut *tx)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(affected, 1, "{mutation}");
+    if let Some(sql) = restore {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    db.close().await.unwrap();
+}
+
 async fn owner_transfers(root: &Path) -> i64 {
     let mut db = fixture_connection(root).await;
     let count = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")

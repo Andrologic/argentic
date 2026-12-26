@@ -77,31 +77,12 @@ async fn reject_altered_approval(change_id: bool) {
     );
 
     // Simulate a damaged copy without changing the choices or the visit.
-    let mut db = fixture_connection(root).await;
-    let mut tx = db.begin().await.unwrap();
-    let ddl: String = sqlx::query_scalar(
-        "SELECT sql FROM sqlite_schema WHERE name='engine_flow030_human_payload_immutable'",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
-    sqlx::query("DROP TRIGGER engine_flow030_human_payload_immutable")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
     let update = if change_id {
         "UPDATE engine_flow030_human_requests SET request_id='00000000-0000-4000-8000-000000000001'"
     } else {
         "UPDATE engine_flow030_human_requests SET payload_json=replace(payload_json,'Review','PRIVATE')"
     };
-    let changed = sqlx::query(update).execute(&mut *tx).await.unwrap();
-    assert_eq!(changed.rows_affected(), 1);
-    sqlx::query(sqlx::AssertSqlSafe(ddl))
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    db.close().await.unwrap();
+    corrupt(root, Some("engine_flow030_human_payload_immutable"), update).await;
 
     let redacted = before.approval(&scope, None).await;
     assert_eq!(redacted["id"] != original["id"], change_id);
@@ -133,6 +114,57 @@ async fn reject_altered_approval(change_id: bool) {
     assert!(!page.to_string().contains("PRIVATE"));
     after.result(json!({"op":"quit","approved":[]})).await;
     assert!(after.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn consumed_approval_needs_its_clock_before_transferring_the_next_visit() {
+    for (contract, trigger, mutation) in [
+        (
+            "agsdl-0.4.0",
+            Some("engine_flow030_handoff_clock_immutable"),
+            "UPDATE engine_flow030_handoff_clock SET started_ms='1'
+          WHERE rowid=(SELECT min(rowid) FROM engine_flow030_handoff_clock)",
+        ),
+        (
+            "agsdl-0.7.0",
+            None,
+            "UPDATE engine_flow030_human_requests SET delivery='pending'
+          WHERE delivery='acknowledged'",
+        ),
+    ] {
+        let temp = fixture_for_contract(
+            contract,
+            json!({
+                "entry":"first","steps":{
+                    "first":{"type":"approval","next":{"yes":"second"}},
+                    "second":{"type":"approval","next":{"yes":[]}}
+                }
+            }),
+        );
+        let root = temp.path();
+        let mut before = Process::open(root, POLICY, true).await;
+        let (identity, scope) = start(&mut before).await;
+        let first = before.approval(&scope, None).await;
+        before.result(answer(&scope, &first, "review")).await;
+        before.approval(&scope, Some(&first["id"])).await;
+        assert_eq!(
+            settled_report(&mut before, &scope).await["status"],
+            "consistent"
+        );
+        before.child.kill().await.unwrap();
+
+        // The current inert Start, both inputs and the prior decision are
+        // untouched. Only replay of the consumed visit can detect the gap.
+        corrupt(root, trigger, mutation).await;
+        let mut after = Process::open(root, POLICY, true).await;
+        assert_eq!(owner_transfers(root).await, 0);
+        assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
+        let report = settled_report(&mut after, &scope).await;
+        assert_eq!(report["status"], "diverged", "{report}");
+        assert_eq!(report["difference"], "human");
+        after.result(json!({"op":"quit","approved":[]})).await;
+        assert!(after.child.wait().await.unwrap().success());
+    }
 }
 
 #[tokio::test]

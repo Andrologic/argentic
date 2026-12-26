@@ -836,8 +836,7 @@ async fn host_observation_report() {
     );
 }
 
-#[tokio::test]
-async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
+async fn pre_checkpoint_fixture() -> (Fixture, Host) {
     let doc = WAIT.replace("agsdl-0.3.0", "agsdl-0.4.0");
     let f = Fixture::new(&doc);
     let host = f.open().await.unwrap();
@@ -849,6 +848,54 @@ async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
     ] {
         sqlx::raw_sql(script).execute(&host.pool).await.unwrap();
     }
+    (f, host)
+}
+
+#[tokio::test]
+async fn resumes_an_uncommitted_legacy_approval_before_evaluating_it() {
+    let (f, host) = pre_checkpoint_fixture().await;
+    let runtime = host.engine.flow030();
+    let gap = runtime.install_operator_test_hook("clock.reserved");
+    let started = host.start("old".into(), entry(), false).await.unwrap();
+    let system = started.receipt.identity.system_start_id;
+    tokio::time::timeout(std::time::Duration::from_secs(8), gap.reached())
+        .await
+        .unwrap();
+    runtime.supervisors.crash_operator_fixture(&system).await;
+    let pending: String = sqlx::query_scalar(
+        "SELECT request_id FROM engine_flow030_human_requests JOIN engine_flow030_clock_events
+         USING(system_id,invocation_id) WHERE output_json IS NULL
+          AND ticket_json ->> '$.stateJson'=''",
+    )
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    host.pool.close().await;
+    drop(host);
+
+    let resumed = Host::open_resuming(
+        HostOptions::new(&f.data, &f.workspace, &f.source, &f.policy, &f.digest),
+        &BTreeSet::new(),
+        Ok,
+    )
+    .await
+    .unwrap();
+    assert!(!resumed.runs().await.unwrap()[0].interrupted);
+    let request = next_approval(&resumed.pool, &system).await;
+    assert_eq!(request.0, pending);
+    let scope = HumanScope030 {
+        system_start_id: system.clone(),
+        source: started.capture.source,
+    };
+    approve(&resumed, &scope, request, "yes").await;
+    await_verdict(&resumed.pool, &system).await;
+    resumed.shutdown(&[]).await.unwrap();
+    resumed.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
+    let (f, host) = pre_checkpoint_fixture().await;
     let started = host.start("old".into(), entry(), false).await.unwrap();
     let id = started.receipt.identity;
     let scope = HumanScope030 {
