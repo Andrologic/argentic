@@ -71,7 +71,7 @@ pub struct ActivationSession {
     pub capabilities: Option<SessionCapabilities>,
     /// Requested instance selection, defaulting to shared.
     pub selector: Instance030,
-    /// Local instance assigned by the reducer, absent before admission.
+    /// Local instance assigned by the reducer, possibly before admission.
     pub instance_id: Option<String>,
     /// Last earlier activation in this instance with its own Start effect.
     /// This is a history link, independent of provider availability.
@@ -87,6 +87,10 @@ pub struct ActivationSession {
     /// The reducer still awaits physical completion. This does not imply
     /// that any process survived a host interruption.
     pub physical: bool,
+    /// A durable handoff exists for this activation's own Start. Remains true
+    /// after completion. This does not imply a provider request was sent.
+    #[serde(default)]
+    pub admitted: bool,
     /// Provider-independent failure category when a work failure was joined.
     pub failure_code: Option<String>,
     /// Optional closed diagnostic reported by the executor. Independent of
@@ -138,10 +142,19 @@ impl VerifiedActivation {
         let registry = argentic_core::durable_json::value(&self.capture.registry_json)?;
         let observed = captured_observation(&registry, &self.agent)?;
         let capabilities = SessionCapabilities::retained(observed)?;
-        let interrupted: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM engine_flow030_interruptions WHERE system_id=?)",
+        // verified_activation already replayed the handoff, Start settlement
+        // and matching admission in this snapshot. A steer can share the
+        // recipient's instance without ever receiving a Start of its own.
+        let (interrupted, admitted): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM engine_flow030_interruptions WHERE system_id=?1),
+                    EXISTS(SELECT 1 FROM engine_flow030_work_admissions
+                           WHERE system_id=?1 AND invocation_id=?2
+                             AND activation_id=?3 AND start_effect_id=?4)",
         )
         .bind(system)
+        .bind(&state.identity.flow_invocation_id)
+        .bind(&activation.id)
+        .bind(&activation.start_effect_id)
         .fetch_one(&mut *db)
         .await?;
         let operator = state.operator_holds.get(&activation.id).map(|hold| {
@@ -244,6 +257,7 @@ impl VerifiedActivation {
             steered_into,
             phase: activation.phase.clone(),
             physical: activation.physical,
+            admitted,
             failure_code,
             executor_failure_code,
             run_verdict: if interrupted {

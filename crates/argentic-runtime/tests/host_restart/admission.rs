@@ -1,6 +1,80 @@
 //! Use the same Host, SQLite database and native transports for the whole
 //! graph. The provider and CLI binaries are the deterministic test peers.
 
+#[tokio::test]
+async fn session_distinguishes_waiting_for_a_slot_from_an_admitted_work() {
+    use super::*;
+
+    let mut server = mock_chat::Server::start().await;
+    let temp = agent_fixture(&server, 4);
+    let root = temp.path();
+    let mut doc = mock_chat::document();
+    doc["flow"]["steps"]["read"]["next"] = json!(["first", "second", "queued"]);
+    for (name, instance) in [("first", "alpha"), ("second", "beta"), ("queued", "alpha")] {
+        doc["flow"]["steps"][name] = json!({
+            "type":"agent","agent":"worker","instance":instance,"prompt":name,"next":[]
+        });
+    }
+    std::fs::write(root.join("source.json"), doc.to_string()).unwrap();
+    std::fs::write(root.join("limits.json"), r#"{"agents":{"global":1}}"#).unwrap();
+    let mut host = Process::open(root, POLICY, false).await;
+    let (identity, scope) = start(&mut host).await;
+    submit(server.next().await, "lead");
+    let first = server.next().await;
+    let page = host.result(json!({"op":"inspect","query":scope})).await;
+    let session = |step: &str| {
+        let item = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["kind"] == "activation" && it["value"]["step"] == json!([step]))
+            .unwrap();
+        json!({"op":"session","systemStartId":identity["systemStartId"],"activationId":item["value"]["id"]})
+    };
+    let usage = host.result(json!({"op":"usage","query":scope})).await;
+    for (step, phase, physical, admitted) in [
+        ("read", "done", false, true),
+        ("first", "running", true, true),
+        ("second", "running", true, false),
+        ("queued", "queued", false, false),
+    ] {
+        let view = host.result(session(step)).await;
+        assert_eq!(view["phase"], phase, "{view}");
+        assert_eq!(view["physical"], physical, "{view}");
+        assert_eq!(view["admitted"], admitted, "{view}");
+        assert_eq!(
+            usage["activations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|work| work["activationId"] == view["activationId"]),
+            admitted
+        );
+    }
+    let refused = host
+        .send(json!({"op":"controlRun","input":{
+            "scope":page["scope"],"requestId":"interrupt-deferred",
+            "action":{"kind":"interruptWork","activationId":session("second")["activationId"]}
+        }}))
+        .await;
+    assert_eq!(refused["error"]["code"], "OPERATOR_TRANSITION", "{refused}");
+    submit(first, "one");
+    submit(server.next().await, "two");
+    submit(server.next().await, "three");
+    assert_eq!(verdict(&mut host, &scope, &identity).await, "succeeded");
+    host.result(json!({"op":"quit","approved":[]})).await;
+    assert!(host.child.wait().await.unwrap().success());
+
+    let mut reopened = Process::open(root, POLICY, false).await;
+    for step in ["second", "queued"] {
+        let view = reopened.result(session(step)).await;
+        assert_eq!(view["admitted"], true, "{view}");
+        assert_eq!(view["physical"], false);
+    }
+    reopened.result(json!({"op":"quit","approved":[]})).await;
+    assert!(reopened.child.wait().await.unwrap().success());
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn a_full_harness_allows_another_harness_human_answer_and_stop() {

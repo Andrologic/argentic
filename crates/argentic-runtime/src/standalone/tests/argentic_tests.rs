@@ -1785,7 +1785,17 @@ async fn steers_active_shared_work_and_preserves_the_conversation() {
         followup.tool("agsdl_submit_result", submission);
         let state = finish(&host, &run).await;
         assert_eq!(state["verdict"], "succeeded", "{state}");
-        assert_eq!(state["steerDeliveries"][0]["status"], "consumed", "{state}");
+        let signal = &state["steerDeliveries"][0];
+        assert_eq!(signal["status"], "consumed", "{state}");
+        let system = &run.receipt.identity.system_start_id;
+        let delivery = host
+            .session(system, signal["deliveryActivationId"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert!(!delivery.admitted);
+        let target = delivery.steered_into.as_deref().unwrap();
+        assert_eq!(signal["work"]["activationId"], target);
+        assert!(host.session(system, target).await.unwrap().admitted);
         close(&host).await;
     }
 }

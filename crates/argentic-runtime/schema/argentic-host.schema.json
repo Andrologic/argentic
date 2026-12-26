@@ -38,6 +38,11 @@
           "description": "Native adapter identity fixed for this run.",
           "type": "string"
         },
+        "admitted": {
+          "description": "A durable handoff exists for this activation's own Start. Remains true after completion. This does not imply a provider request was sent.",
+          "default": false,
+          "type": "boolean"
+        },
         "agent": {
           "description": "Agent name from the frozen plan.",
           "type": "string"
@@ -95,7 +100,7 @@
           "type": "string"
         },
         "instanceId": {
-          "description": "Local instance assigned by the reducer, absent before admission.",
+          "description": "Local instance assigned by the reducer, possibly before admission.",
           "type": [
             "string",
             "null"

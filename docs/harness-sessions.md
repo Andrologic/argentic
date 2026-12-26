@@ -61,9 +61,19 @@ représente une commande JSON indépendante.
 `Host::session(run, activation).await` renvoie une `ActivationSession`.
 `instanceId` est local à l’exécution. Une activation `new` reçoit un
 identifiant distinct. `previousActivationId` relie les demandes de la même
-instance ayant déjà reçu un ordre de démarrage. Le champ `physical` indique
-que le moteur attend encore la fin physique du travail. Après une coupure,
-consultez aussi `runVerdict`, `operator` et la projection `inspect`.
+instance ayant déjà reçu un ordre de démarrage.
+
+Le champ `physical` indique que le moteur attend encore la fin physique
+du travail. Le champ `admitted` passe à `true` quand l’hôte enregistre la
+remise de cette activation à son exécuteur. Une activation `running` avec
+`physical: true` et `admitted: false` peut encore attendre un créneau.
+Une consigne `steer` absorbée par un autre travail reste à `admitted: false`
+et indique sa cible dans `steeredInto`.
+
+L’admission reste visible après la fin du travail et après réouverture.
+Elle ne garantit ni l’envoi au fournisseur ni la possibilité d’interrompre
+le travail. Après une coupure, consultez aussi `runVerdict`, `operator`
+et la projection `inspect`.
 
 Le champ `capabilities` décrit le profil retenu au démarrage. Il vaut
 `null` pour une ancienne capture ou un adaptateur qui ne déclare pas de
