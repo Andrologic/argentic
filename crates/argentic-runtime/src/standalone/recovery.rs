@@ -288,8 +288,9 @@ async fn approval_checkpoint(
             .current
             .as_ref()
             .is_some_and(|id| !state.activations.iter().any(|a| a.id == *id && pending(a)))
-        || !session.queue.is_empty()
         || session.discarded
+        || (!session.queue.is_empty()
+            && !crate::engine::flow::recovery::prepared_queue(db, state, session).await?)
     {
         return Err(unavailable());
     }

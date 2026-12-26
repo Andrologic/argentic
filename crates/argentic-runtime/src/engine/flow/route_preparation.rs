@@ -122,7 +122,7 @@ fn route_input_floor(capture: &StartCapture030, producer: &Producer030) -> usize
         + argentic_core::json_string_bytes(&capture.compiled_plan_json)
 }
 
-/// An accepted wait can leave later batch members queued across generations.
+/// A wait or a capacity limit can leave batch members queued across generations.
 /// The previous writer's preparation is evidence for one position, never a
 /// claim on a Start. Reproduce the pure calculation from the retained native
 /// material and bind it to both the settled effect and the accepted event.
@@ -152,9 +152,7 @@ pub(super) async fn retained_occurrence(
          WHERE p.system_id=?1 AND p.invocation_id=?2 AND p.prepare_id=?3 AND p.native_receipt_id=?4
            AND p.reference_json=?5 AND p.producer_json=?6 AND v.target_ordinal=?7 AND v.item_index=?8
            AND o.status='settled' AND o.settlement_json IS NOT NULL AND s.native_receipt_id<>''
-           AND e.receipt_json IS NOT NULL AND e.diagnostic_json IS NULL
-           AND EXISTS(SELECT 1 FROM engine_flow030_events w WHERE w.system_id=?1 AND w.invocation_id=?2
-             AND w.receipt_json ->> '$.waitStartedAtMs' IS NOT NULL AND w.diagnostic_json IS NULL)",
+           AND e.receipt_json IS NOT NULL AND e.diagnostic_json IS NULL",
     )
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)

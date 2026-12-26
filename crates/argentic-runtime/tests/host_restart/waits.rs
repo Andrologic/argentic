@@ -96,33 +96,22 @@ async fn requires_durable_opt_in_before_start() {
 }
 
 #[tokio::test]
-async fn deadline_survives_two_restarts_and_overdue_wakes_once() {
-    let temp = document(3000);
+async fn overdue_wait_wakes_once_and_the_approval_survives_another_restart() {
+    let temp = document(1500);
     let root = temp.path();
     let mut before = Process::open(root, POLICY, true).await;
-    let (identity, scope, projection, deadline) = begin_delay(&mut before).await;
+    let (identity, scope, _, deadline) = begin_delay(&mut before).await;
     before.child.kill().await.unwrap();
-    let digest = format!("{:x}", Sha256::digest(POLICY));
-    let refused = Host::open_with_options(HostOptions::new(
-        &root.join("data"),
-        &root.join("workspace"),
-        &root.join("source.json"),
-        &root.join("policy.json"),
-        &digest,
-    ))
-    .await;
-    assert_eq!(refused.err().unwrap().code, "HOST_CAPABILITY");
-    let mut fresh = Process::open(root, POLICY, true).await;
-    assert_eq!(waiting(&mut fresh, &scope).await, (projection, deadline));
-    assert!(now_ms() < deadline);
-    fresh.child.kill().await.unwrap();
     sleep(Duration::from_millis(
         deadline.saturating_sub(now_ms()) + 10,
     ))
     .await;
-    let mut after = Process::open(root, POLICY, true).await;
-    let confirm = after.approval(&scope, None).await;
+    let mut fresh = Process::open(root, POLICY, true).await;
+    let confirm = fresh.approval(&scope, None).await;
     assert!(now_ms() >= deadline);
+    fresh.child.kill().await.unwrap();
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(after.approval(&scope, None).await["id"], confirm["id"]);
     assert_eq!(
         after.result(json!({"op":"humans","scope":scope})).await["total"],
         "2"
@@ -165,10 +154,34 @@ async fn pause_and_stop_suppress_an_overdue_wake_after_restart() {
 async fn max_safe_duration_keeps_the_exact_absolute_deadline() {
     let duration = 9_007_199_254_740_991;
     let temp = document(duration);
-    let mut process = Process::open(temp.path(), POLICY, true).await;
+    let root = temp.path();
+    let mut process = Process::open(root, POLICY, true).await;
     let at = now_ms();
-    let (identity, _, _, deadline) = begin_delay(&mut process).await;
+    let (identity, scope, projection, deadline) = begin_delay(&mut process).await;
     assert!((at..=now_ms()).contains(&(deadline - duration)));
+    process.child.kill().await.unwrap();
+    let digest = format!("{:x}", Sha256::digest(POLICY));
+    let refused = Host::open_with_options(HostOptions::new(
+        &root.join("data"),
+        &root.join("workspace"),
+        &root.join("source.json"),
+        &root.join("policy.json"),
+        &digest,
+    ))
+    .await;
+    assert_eq!(refused.err().unwrap().code, "HOST_CAPABILITY");
+    // Use a long wait to check the exact projection across restarts without
+    // assuming that a process can reopen a database in a few seconds.
+    process = Process::open(root, POLICY, true).await;
+    assert_eq!(
+        waiting(&mut process, &scope).await,
+        (projection.clone(), deadline)
+    );
+    process.child.kill().await.unwrap();
+    process = Process::open(root, POLICY, true).await;
+    assert_eq!(waiting(&mut process, &scope).await, (projection, deadline));
+    assert!(now_ms() < deadline);
+    assert_eq!(owner_transfers(root).await, 2);
     process
         .result(json!({"op":"stop","systemStartId":identity["systemStartId"],"requestId":"stop"}))
         .await;
@@ -520,4 +533,201 @@ async fn sequential_approval_batch_releases_only_the_next_item_after_restart() {
     assert!(after.child.wait().await.unwrap().success());
     assert_eq!(owner_transfers(root).await, 1);
     replay(root, identity, 2).await;
+}
+
+#[tokio::test]
+async fn capacity_preserves_pending_approvals_even_without_a_wait() {
+    let temp = fixture_for_contract(
+        "agsdl-0.7.0",
+        json!({"entry":"gate","steps":{
+            "gate":{"type":"approval","title":"Gate","next":{"yes":["left","right"]}},
+            "left":{"type":"approval","title":"Left","next":{"yes":[]}},
+            "right":{"type":"approval","title":"Right","next":{"yes":[]}}
+        }}),
+    );
+    let root = temp.path();
+    std::fs::write(root.join("limits.json"), r#"{"maxActiveWorkPerRun":1}"#).unwrap();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (identity, scope) = start(&mut before).await;
+    let gate = before.approval(&scope, None).await;
+    before.result(answer(&scope, &gate, "gate")).await;
+    let first = before.approval(&scope, Some(&gate["id"])).await;
+    assert_eq!(first["content"]["title"], "Left");
+    before.child.kill().await.unwrap();
+
+    let mut after = Process::open(root, POLICY, true).await;
+    let restored = after.approval(&scope, None).await;
+    assert_eq!(restored["id"], first["id"]);
+    assert_eq!(
+        after.result(json!({"op":"humans","scope":scope})).await["total"],
+        "2"
+    );
+    after.result(answer(&scope, &restored, "left")).await;
+    let second = after.approval(&scope, Some(&first["id"])).await;
+    assert_eq!(second["content"]["title"], "Right");
+    after.result(answer(&scope, &second, "right")).await;
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
+    assert_eq!(
+        after.result(json!({"op":"humans","scope":scope})).await["total"],
+        "3"
+    );
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+    assert_eq!(owner_transfers(root).await, 1);
+    replay(root, &identity, 0).await;
+}
+
+async fn cut_before_agent_admission(
+    server: &mut mock_chat::Server,
+    history: bool,
+    delivery: &str,
+) -> (tempfile::TempDir, Value, Value, Value) {
+    let temp = agent_fixture(server, 12);
+    let root = temp.path();
+    let mut doc = mock_chat::document();
+    doc["contract"] = json!("agsdl-0.7.0");
+    doc["flow"] = json!({"entry":"gate","steps":{
+        "gate":{"type":"approval","title":"Gate","next":{"yes":"pause"}},
+        "pause":{"type":"wait","durationMs":1,"next":[
+            "hold",
+            {"step":"work","message":{"prompt":"Original job"}},
+            {"step":"signal","message":{"prompt":"Extra message"}}
+        ]},
+        "hold":{"type":"approval","title":"Hold","next":{"yes":[]}},
+        "work":{"type":"agent","agent":"worker","delivery":"queue","next":[]},
+        "signal":{"type":"agent","agent":"worker","delivery":delivery,"next":[]}
+    }});
+    if history {
+        doc["flow"]["entry"] = json!("lead");
+        doc["flow"]["steps"]["lead"] = json!({"type":"agent","agent":"worker","delivery":"queue","prompt":"Lead mission","next":"gate"});
+    }
+    std::fs::write(root.join("source.json"), doc.to_string()).unwrap();
+    std::fs::write(
+        root.join("limits.json"),
+        r#"{"maxActiveWorkPerRun":1,"agents":{"global":1}}"#,
+    )
+    .unwrap();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (identity, scope) = start(&mut before).await;
+    if history {
+        submit(server.next_for("lead").await, "Lead result");
+    }
+    let gate = before.approval(&scope, None).await;
+    before.result(answer(&scope, &gate, "gate")).await;
+    let hold = before.approval(&scope, Some(&gate["id"])).await;
+    assert_eq!(hold["content"]["title"], "Hold");
+    before.child.kill().await.unwrap();
+    let mut db = fixture_connection(root).await;
+    let (pending, admissions): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),(SELECT count(*) FROM engine_flow030_work_admissions)
+         FROM engine_flow030_outbox WHERE status='pending' AND effect_json ->> '$.kind.kind' IN ('start','steer')"
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    assert_eq!(pending, 1 + i64::from(delivery == "steer"));
+    assert_eq!(admissions, i64::from(history));
+    assert!(!server.has_pending_request());
+    (temp, identity, scope, hold)
+}
+
+#[tokio::test]
+async fn capacity_preserves_unsent_steering_and_the_checkpointed_queue_in_order() {
+    for (history, delivery) in [(false, "steer"), (true, "steer"), (true, "queue")] {
+        let mut server = mock_chat::Server::start().await;
+        let (temp, identity, scope, hold) =
+            cut_before_agent_admission(&mut server, history, delivery).await;
+        let root = temp.path();
+        let mut after = Process::open(root, POLICY, true).await;
+        assert_eq!(owner_transfers(root).await, 1, "{history} {delivery}");
+        let restored = after.approval(&scope, None).await;
+        assert_eq!(restored["id"], hold["id"]);
+        assert!(!server.has_pending_request());
+        after.result(answer(&scope, &restored, "hold")).await;
+        let mut request = server.next_for("original job").await;
+        if delivery == "queue" {
+            let messages = request.body["messages"].to_string();
+            assert!(
+                messages.contains("Original job") && !messages.contains("Extra message"),
+                "{messages}"
+            );
+            submit(request, "Work result");
+            request = server.next_for("queued message").await;
+        } else {
+            // Keep the recipient live up to the first safe point for a steer.
+            for _ in 0..6 {
+                if request.body["messages"]
+                    .to_string()
+                    .contains("Extra message")
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(30)).await;
+                request.tool("list", json!({}));
+                request = server.next_for("steer").await;
+            }
+        }
+        let messages = request.body["messages"].to_string();
+        assert_eq!(messages.matches("Extra message").count(), 1, "{messages}");
+        assert_eq!(messages.matches("Original job").count(), 1, "{messages}");
+        assert_eq!(
+            messages.matches("Review this").count(),
+            usize::from(history),
+            "{messages}"
+        );
+        submit(request, "Completed");
+        assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
+        after.result(json!({"op":"quit","approved":[]})).await;
+        assert!(after.child.wait().await.unwrap().success());
+        assert!(!server.has_pending_request());
+        let mut db = fixture_connection(root).await;
+        let (admissions, steers): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM engine_flow030_work_admissions),
+              (SELECT count(*) FROM engine_flow030_handoffs WHERE receipt_json ->> '$.kind'='nativeSteerConsumed030')"
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+        assert_eq!(
+            admissions,
+            1 + i64::from(history) + i64::from(delivery == "queue")
+        );
+        assert_eq!(steers, i64::from(delivery == "steer"));
+        replay(root, &identity, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn pending_steer_rejects_a_handoff_prior_admission_or_mismatched_recipient() {
+    for mutation in [
+        "INSERT INTO engine_flow030_handoffs(system_id,invocation_id,effect_id,owner_epoch,generation,receipt_json)
+         SELECT o.system_id,o.invocation_id,o.effect_id,o.owner_epoch,a.generation,
+                json_object('kind','nativeSteerConsumed030','effectId',o.effect_id)
+         FROM engine_flow030_outbox o JOIN engine_flow030_owners a USING(system_id,invocation_id)
+         WHERE o.status='pending' AND o.effect_json ->> '$.kind.kind'='steer'",
+        "INSERT INTO engine_flow030_work_admissions(system_id,invocation_id,activation_id,start_effect_id,
+           owner_epoch,generation,capture_sha256,context_json,contract_json,options_json,policy_evidence_json)
+         SELECT o.system_id,o.invocation_id,o.effect_json ->> '$.kind.work.activationId',o.effect_id,
+                o.owner_epoch,a.generation,a.capture_sha256,'{}','{}','{}','{}'
+         FROM engine_flow030_outbox o JOIN engine_flow030_owners a USING(system_id,invocation_id)
+         WHERE o.status='pending' AND o.effect_json ->> '$.kind.kind'='start'",
+        "UPDATE engine_flow030_outbox SET effect_json=json_set(effect_json,'$.kind.work.activationId','wrong-work')
+         WHERE status='pending' AND effect_json ->> '$.kind.kind'='steer'",
+    ] {
+        let mut server = mock_chat::Server::start().await;
+        let (temp, identity, scope, _) = cut_before_agent_admission(&mut server, false, "steer").await;
+        let root = temp.path();
+        let mut db = fixture_connection(root).await;
+        let changed = sqlx::query(mutation).execute(&mut db).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        db.close().await.unwrap();
+        let mut after = Process::open(root, POLICY, true).await;
+        assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted", "{mutation}");
+        assert_eq!(owner_transfers(root).await, 0);
+        after.result(json!({"op":"quit","approved":[]})).await;
+        assert!(after.child.wait().await.unwrap().success());
+        assert!(!server.has_pending_request());
+    }
 }

@@ -7,8 +7,8 @@ use crate::{
         dto::EngineOwner,
         failure,
         flow030::{
-            FlowEffect030, FlowEffectKind030, FlowIdentity030, FlowPlan030, FlowState030,
-            PrepareRef030,
+            Activation030, DeliveryOccurrence030, FlowEffect030, FlowEffectKind030,
+            FlowIdentity030, FlowPlan030, FlowState030, InstanceState030, PrepareRef030,
         },
         start030::StartCapture030,
         Result,
@@ -312,6 +312,8 @@ async fn restartable_effects(
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(serde_json::to_string(&state.activations)?)
         .fetch_all(&mut *db).await?;
     let mut approvals = BTreeMap::new();
+    let mut recipients = BTreeMap::new();
+    let mut steers = Vec::new();
     let mut outstanding = state.activations.iter().filter(|a| a.physical).count();
     for row in rows {
         let effect_id: &str = row.try_get("effect_id")?;
@@ -322,12 +324,32 @@ async fn restartable_effects(
         if effect.id != effect_id || effect.identity != *id {
             return Err(refused());
         }
+        if status == "pending" && row.try_get::<Option<&str>, _>("settlement_json")?.is_some() {
+            return Ok(None);
+        }
+        if matches!(effect.kind, FlowEffectKind030::Steer { .. }) {
+            if status != "pending"
+                || effect_epoch != epoch
+                || handoff.is_some()
+                || row.try_get::<bool, _>("call_reserved")?
+                || plan.versions.contract != argentic_core::AGSDL_070
+            {
+                return Ok(None);
+            }
+            // Row order is not authority. Match the exact recipient after
+            // all of its native Start and non-admission proofs have passed.
+            steers.push(effect);
+            continue;
+        }
         let FlowEffectKind030::Start {
             work,
             step,
             agent,
             occurrence,
-            ..
+            sender,
+            message_json,
+            item_json,
+            input_json,
         } = &effect.kind
         else {
             if let FlowEffectKind030::PrepareRoute {
@@ -375,6 +397,12 @@ async fn restartable_effects(
             || activation.stop_effect_id.is_some()
             || activation.step != *step
             || activation.agent != *agent
+            || activation.result.is_some()
+            || activation.occurrence != *occurrence
+            || activation.producer != *sender
+            || activation.message_json != *message_json
+            || activation.item_json != *item_json
+            || activation.input_json != *input_json
             || activation.instance_id != work.agent_instance_id
             || work.start_effect_id != effect_id
         {
@@ -389,49 +417,32 @@ async fn restartable_effects(
             && !row.try_get::<bool, _>("call_reserved")?
         {
             if let Some(occurrence) = occurrence {
-                // A crash after Prepared but before Start leaves a recipient
-                // bound to its old occurrence. Prove it has never been used.
-                let Some(prepare_id) = state
-                    .preparation_receipts
-                    .get(&occurrence.native_receipt_id)
-                else {
-                    return Ok(None);
-                };
-                let Some(preparation) = state.preparations.iter().find(|p| {
-                    p.reference.prepare_id == *prepare_id
-                        && p.status == "consumed"
-                        && Some(&p.producer) == activation.producer.as_ref()
-                }) else {
-                    return Ok(None);
-                };
                 if plan.versions.contract != argentic_core::AGSDL_070
-                    || activation.occurrence.as_ref() != Some(occurrence)
-                    || !super::route_preparation::retained_occurrence(
-                        db,
-                        &preparation.reference,
-                        &preparation.producer,
-                        occurrence,
-                    )
-                    .await
-                    .map_err(super::store_error)?
+                    || !prepared_recipient(db, state, activation, occurrence).await?
                 {
                     return Ok(None);
                 }
                 let admitted: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM engine_flow030_work_admissions
-                     WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)
+                     WHERE system_id=?1 AND invocation_id=?2 AND (start_effect_id=?3 OR activation_id=?4))
                      OR EXISTS(SELECT 1 FROM engine_flow030_clock_works
-                     WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)
+                     WHERE system_id=?1 AND invocation_id=?2 AND (start_effect_id=?3 OR activation_id=?4))
                      OR EXISTS(SELECT 1 FROM engine_flow030_handoff_clock
+                     WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)
+                     OR EXISTS(SELECT 1 FROM engine_flow030_no_admissions
                      WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)",
                 )
                 .bind(&id.system_start_id)
                 .bind(&id.flow_invocation_id)
                 .bind(effect_id)
+                .bind(&work.activation_id)
                 .fetch_one(&mut *db)
                 .await?;
                 if admitted {
                     return Ok(None);
+                }
+                if agent.is_some() {
+                    recipients.insert(effect_id.to_owned(), activation);
                 }
             }
             continue;
@@ -488,7 +499,6 @@ async fn restartable_effects(
             // atomically with adoption. Never reissue the Start.
             if request_count != 0
                 || plan.versions.contract != argentic_core::AGSDL_070
-                || !plan.steps.iter().any(|entry| entry.r#type == "wait")
                 || !crate::engine::human::HumanBroker030::reserve_recovered_approval_tx(
                     db,
                     &effect,
@@ -503,5 +513,177 @@ async fn restartable_effects(
         }
         approvals.insert(work.activation_id.clone(), effect_id.to_owned());
     }
+    for steer in steers {
+        if !unsent_steer(db, state, &recipients, &steer).await? {
+            return Ok(None);
+        }
+    }
     Ok((outstanding == 0).then_some(approvals))
+}
+
+/// The old owner may have prepared a whole batch while some members are
+/// still waiting for capacity. Bind each to the exact consumed preparation.
+async fn prepared_recipient(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    activation: &Activation030,
+    occurrence: &DeliveryOccurrence030,
+) -> Result<bool> {
+    let Some(prepare_id) = state
+        .preparation_receipts
+        .get(&occurrence.native_receipt_id)
+    else {
+        return Ok(false);
+    };
+    let Some(preparation) = state.preparations.iter().find(|p| {
+        p.reference.prepare_id == *prepare_id
+            && p.status == "consumed"
+            && Some(&p.producer) == activation.producer.as_ref()
+    }) else {
+        return Ok(false);
+    };
+    Ok(activation.occurrence.as_ref() == Some(occurrence)
+        && super::route_preparation::retained_occurrence(
+            db,
+            &preparation.reference,
+            &preparation.producer,
+            occurrence,
+        )
+        .await
+        .map_err(super::store_error)?)
+}
+
+/// A restored checkpoint can have additional batch members behind the
+/// current, never-admitted Start. Queue order is bound by the journal replay.
+/// No Start, steer or previous admission may belong to a queued activation.
+pub(crate) async fn prepared_queue(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    session: &InstanceState030,
+) -> Result<bool> {
+    let Some(head) = state
+        .activations
+        .iter()
+        .find(|a| session.current.as_ref() == Some(&a.id))
+    else {
+        return Ok(false);
+    };
+    if head.instance_id.as_ref() != Some(&session.id)
+        || head.agent.as_ref() != Some(&session.agent)
+        || head.selector.as_ref() != Some(&session.selector)
+    {
+        return Ok(false);
+    }
+    for id in &session.queue {
+        let Some(a) = state.activations.iter().find(|a| &a.id == id) else {
+            return Ok(false);
+        };
+        let Some(occurrence) = a.occurrence.as_ref() else {
+            return Ok(false);
+        };
+        if a.phase != "queued"
+            || a.delivery != "queue"
+            || a.physical
+            || a.start_effect_id.is_some()
+            || a.stop_effect_id.is_some()
+            || a.result.is_some()
+            || a.instance_id != head.instance_id
+            || a.agent != head.agent
+            || a.selector != head.selector
+            || !prepared_recipient(db, state, a, occurrence).await?
+        {
+            return Ok(false);
+        }
+    }
+    let used: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM engine_flow030_work_admissions
+            WHERE system_id=?1 AND invocation_id=?2 AND activation_id IN (SELECT value FROM json_each(?3)))
+          OR EXISTS(SELECT 1 FROM engine_flow030_outbox WHERE system_id=?1 AND invocation_id=?2
+            AND (effect_json ->> '$.kind.work.activationId' IN (SELECT value FROM json_each(?3))
+              OR effect_json ->> '$.kind.deliveryActivationId' IN (SELECT value FROM json_each(?3))))",
+    )
+    .bind(&state.identity.system_start_id)
+    .bind(&state.identity.flow_invocation_id)
+    .bind(serde_json::to_string(&session.queue)?)
+    .fetch_one(&mut *db)
+    .await?;
+    Ok(!used)
+}
+
+/// A steer can stay queued across restart only when the recipient itself
+/// passed all pending Start checks. Ownership replay also verifies the exact
+/// effect bytes, work journal, absence of settlements and delivery records.
+/// Pause and operator holds still apply at dispatch under the new owner.
+async fn unsent_steer(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    recipients: &BTreeMap<String, &Activation030>,
+    effect: &FlowEffect030,
+) -> Result<bool> {
+    let FlowEffectKind030::Steer {
+        work,
+        delivery_activation_id,
+        message_json,
+        occurrence: Some(occurrence),
+        sender,
+    } = &effect.kind
+    else {
+        return Ok(false);
+    };
+    let Some(recipient) = recipients.get(&work.start_effect_id) else {
+        return Ok(false);
+    };
+    let Some(delivery) = state
+        .activations
+        .iter()
+        .find(|a| a.id == *delivery_activation_id)
+    else {
+        return Ok(false);
+    };
+    if recipient.id != work.activation_id
+        || recipient.instance_id != work.agent_instance_id
+        || !crate::persistence::flow030::accepts_steer030(state, work)
+        || !state.instances.iter().any(|session| {
+            Some(&session.id) == work.agent_instance_id.as_ref()
+                && Some(&session.agent) == recipient.agent.as_ref()
+                && session.current.as_ref() == Some(&work.activation_id)
+                && !session.discarded
+        })
+        || !state.steer_deliveries.iter().any(|record| {
+            record.effect_id == effect.id
+                && record.work == *work
+                && record.delivery_activation_id == *delivery_activation_id
+                && record.status == "pending"
+                && record.resolved_event_id.is_none()
+                && record.reason.is_none()
+        })
+        || delivery.phase != "steering"
+        || delivery.delivery != "steer"
+        || delivery.selector != recipient.selector
+        || delivery.physical
+        || delivery.start_effect_id.is_some()
+        || delivery.stop_effect_id.is_some()
+        || delivery.result.is_some()
+        || delivery.instance_id != recipient.instance_id
+        || delivery.agent != recipient.agent
+        || delivery.producer != *sender
+        || delivery.message_json.as_deref().unwrap_or("{}") != message_json
+        || !prepared_recipient(db, state, delivery, occurrence).await?
+    {
+        return Ok(false);
+    }
+    let evidence: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM engine_flow030_events
+          WHERE system_id=?1 AND invocation_id=?2 AND
+            (event_json ->> '$.kind.SteerConsumed.effect_id'=?3 OR event_json ->> '$.kind.SteerFailed.effect_id'=?3))
+          OR EXISTS(SELECT 1 FROM engine_flow030_work_admissions
+            WHERE system_id=?1 AND invocation_id=?2 AND (activation_id=?4 OR start_effect_id=?3))",
+    )
+    .bind(&state.identity.system_start_id)
+    .bind(&state.identity.flow_invocation_id)
+    .bind(&effect.id)
+    .bind(delivery_activation_id)
+    .fetch_one(&mut *db)
+    .await?;
+    Ok(!evidence)
 }

@@ -82,6 +82,20 @@ avec la transition enregistrée. Il ne consulte aucun fournisseur pour
 cette vérification. La même règle s’applique si la coupure survient juste
 après le réveil, avant la prise en charge du second élément.
 
+Un plafond de travaux actifs peut aussi laisser une branche en file sans
+qu’aucune étape `wait` ne soit passée. Pour AgSDL 0.7, l’hôte applique les
+mêmes vérifications au destinataire en attente d’une place. Après une
+coupure, une approbation ouverte conserve son identifiant et la branche
+suivante reste en file jusqu’à la libération de la place.
+
+Pour une conversation Argentic restaurée, chaque message en file doit
+correspondre à une occurrence préparée pour cette instance, dans l’ordre
+du journal et sans travail déjà admis. Un message `steer` en attente peut
+suivre le transfert si son destinataire exact attend lui aussi son premier
+démarrage. L’hôte vérifie les deux occurrences et l’absence de remise,
+de réservation, de consommation et d’échec. Un message déjà confié à un
+agent en cours d’exécution ne peut pas être renvoyé par cette reprise.
+
 Pour les approbations AgSDL 0.7, une transaction unique enregistre la
 prise en charge, le reçu de remise et l’heure de départ du délai. En cas
 de coupure avant sa validation, la demande reste en file. Un ancien
