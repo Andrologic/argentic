@@ -190,15 +190,22 @@ messages, `sessions` affiche les remises par identifiant. Le champ
 `sequence` indique l’ordre des activations.
 
 « Aucun reçu » signifie qu’à la révision lue, aucune acceptation n’est
-enregistrée pour cette clé. Une commande en cours peut encore aboutir.
+enregistrée pour cette clé. Tant que l’exécution reste active, une commande
+en cours peut encore aboutir. Une livraison ne lève pas la pause globale
+(`paused`). Une attestation d’arrêt par un opérateur (`stopAttested`)
+ne confirme pas la remise du message.
+
 Si vous répétez volontairement `deliver`, conservez la même clé, la même
 cible, le même mode et le fichier exact, espaces, nombres et fins de ligne
 compris. Cette commande peut déclencher l’envoi si la première tentative
 avait échoué avant l’enregistrement.
 
 En AgSDL 0.4.0 et ultérieur, `delivered` indique la remise à l’exécuteur ou
-la confirmation du guidage. `admitted` concerne l’admission d’un travail
-par l’hôte. Il ne garantit pas qu’une requête a atteint le fournisseur.
+la confirmation du guidage. Dans les journaux AgSDL 0.3.0, `delivered`
+peut apparaître dès l’ordre de démarrage, avant l’admission du travail
+par l’hôte (`admitted`). L’admission ne garantit pas qu’une requête a
+atteint le fournisseur.
+
 Pour `steer`, `targetActivationId` indique le travail visé et
 `steeredInto` celui qui a confirmé la réception. Un retour en file
 (`fallback`) peut conduire à un travail distinct. Si `steerFailure`

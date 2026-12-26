@@ -266,6 +266,21 @@ class OperatorReadouts(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "cette clé"):
                 self.invoke("delivery", [invalid], "--operation-id", key)
 
+    def test_delivery_lookup_distinguishes_pause_and_stop_attestation_from_receipt(self):
+        report = {"scope": QUERY, "deliveryId": "id", "revision": "25", "verdict": None,
+                  "stopping": False, "terminationUncertain": False, "delivery": None}
+        paused, calls = self.invoke("delivery", [dict(report, paused=True)], "--operation-id", "id")
+        self.assertIn("ne lève pas la pause globale", paused)
+        self.assertIn("encore être accepté", paused)
+        self.assertEqual([item.args[0] for item in calls], ["lookupDelivery"])
+        for state in [dict(stopAttested=True), dict(stopping=True), dict(verdict="interrupted")]:
+            with self.subTest(state=state):
+                out, calls = self.invoke("delivery", [dict(report, **state)], "--operation-id", "id")
+                self.assertIn("Aucun reçu", out)
+                self.assertNotIn("encore être accepté", out)
+                self.assertEqual("ne confirme pas la remise" in out, bool(state.get("stopAttested")))
+                self.assertEqual([item.args[0] for item in calls], ["lookupDelivery"])
+
     def test_delivery_lookup_distinguishes_target_admission_and_confirmed_receipt(self):
         report = {"scope": QUERY, "deliveryId": "id", "revision": "25", "verdict": None,
                   "stopping": False, "terminationUncertain": False}

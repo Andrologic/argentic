@@ -704,14 +704,19 @@ def show_delivery(call, query, args):
     report = call("lookupDelivery", query=query, deliveryId=args.operation_id)
     if report["scope"] != query or report["deliveryId"] != args.operation_id:
         raise RuntimeError("La remise ne correspond pas à cette exécution ou à cette clé.")
-    print("Livraison", display({
-        key: report[key] for key in ("deliveryId", "revision", "verdict", "stopping", "terminationUncertain")
-    }))
+    fields = ("deliveryId", "revision", "verdict", "stopping", "terminationUncertain", "paused", "stopAttested")
+    print("Livraison", display({key: report[key] for key in fields if key in report}))
+    active = report["verdict"] is None and not report["stopping"] and not report.get("stopAttested")
+    if report.get("stopAttested"):
+        print("Arrêt attesté par un opérateur. Cette attestation ne confirme pas la remise du message.")
+    elif active and report.get("paused"):
+        print("Exécution en pause. Un message ne lève pas la pause globale.")
     if report["terminationUncertain"]:
         print("Fin physique du travail non confirmée par l’hôte.")
     delivery = report["delivery"]
     if delivery is None:
-        print("Aucun reçu pour cette clé à cette révision. Un envoi en cours peut encore être accepté.")
+        note = " Un envoi en cours peut encore être accepté." if active else ""
+        print("Aucun reçu pour cette clé à cette révision." + note)
         return
     print("Reçu", display({
         key: delivery[key] for key in ("eventId", "acceptedRevision", "agentName", "instance", "delivery")
