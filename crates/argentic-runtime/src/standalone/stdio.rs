@@ -57,6 +57,8 @@ pub enum Command {
         /// Page query. Omit it for an unpaged inventory.
         page: Option<RunPageQuery>,
     },
+    /// List this host's runs that require shutdown consent.
+    ActiveRuns {},
     /// Read a page of a retained run projection.
     Inspect {
         /// Captured run identity.
@@ -174,6 +176,7 @@ impl Command {
                 (Operation::StartFromCheckpoint, None, Some(request_id), None)
             }
             Self::Runs { .. } => (Operation::Runs, None, None, None),
+            Self::ActiveRuns {} => (Operation::ActiveRuns, None, None, None),
             Self::Inspect { query, .. } => {
                 (Operation::Inspect, Some(&query.system_start_id), None, None)
             }
@@ -261,6 +264,8 @@ pub enum Operation {
     StartFromCheckpoint,
     /// List retained Starts.
     Runs,
+    /// List the runs requiring shutdown consent.
+    ActiveRuns,
     /// Read a page of a retained run projection.
     Inspect,
     /// Compare the retained journals for a run.
@@ -337,6 +342,14 @@ pub struct StartResult {
     pub source: EngineSourceRevision,
 }
 
+/// Current activity under this host's ownership, including approvals and waits.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActiveRunsResult {
+    /// Run identities requiring consent, sorted by system Start ID.
+    pub system_start_ids: Vec<String>,
+}
+
 /// Adapter declarations. Only opted-in harnesses can be used, subject to preflight.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -402,7 +415,15 @@ fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
     let fields = ["systemStartId", "requestId", "deliveryId"];
     let cases: [(&[Operation], &[&str]); 5] = [
         (
-            &[Preflight, Runs, Capacity, Capabilities, Shutdown, Quit],
+            &[
+                Preflight,
+                Runs,
+                ActiveRuns,
+                Capacity,
+                Capabilities,
+                Shutdown,
+                Quit,
+            ],
             &[],
         ),
         (&[Start, StartFromCheckpoint], &["requestId"]),
@@ -508,6 +529,8 @@ pub enum CommandResult {
     Runs(Vec<RunRecord>),
     /// Run inventory page.
     RunsPage(RunInventoryPage),
+    /// Active run IDs observed when preparing to retire this host.
+    ActiveRuns(ActiveRunsResult),
     /// Retained runtime state.
     Inspect(RuntimeProjectionPage030),
     /// Full replay comparison for the selected run.
@@ -672,6 +695,8 @@ mod tests {
             json!({"result":{"receipt":"answer-1","extra":true}}),
             json!({"result":{"receipt":"answer-1","runs":[]}}),
             json!({"result":{"runs":[],"nextPage":null,"extra":true}}),
+            json!({"result":{"systemStartIds":["run-1"],"extra":true}}),
+            json!({"interrupted":{"op":"activeRuns","outcome":"uncertain","systemStartId":"sys"}}),
             json!({"result":{"kind":"confirmed","requestId":"stop-1","extra":true}}),
             json!({"result":{"drained":false}}),
             json!({"result":{"response":{"text":"done","finishedBy":"other","results":{}}}}),

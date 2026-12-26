@@ -226,6 +226,23 @@
       },
       "additionalProperties": false
     },
+    "ActiveRunsResult": {
+      "description": "Current activity under this host's ownership, including approvals and waits.",
+      "type": "object",
+      "required": [
+        "systemStartIds"
+      ],
+      "properties": {
+        "systemStartIds": {
+          "description": "Run identities requiring consent, sorted by system Start ID.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "AgentCapacity": {
       "description": "Process-local, point-in-time agent demand and occupancy. Overlapping group totals count work once in each matching group.",
       "type": "object",
@@ -880,6 +897,22 @@
           "additionalProperties": false
         },
         {
+          "description": "List this host's runs that require shutdown consent.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "activeRuns"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "Read a page of a retained run projection.",
           "type": "object",
           "required": [
@@ -1385,6 +1418,14 @@
           "allOf": [
             {
               "$ref": "#/definitions/RunInventoryPage"
+            }
+          ]
+        },
+        {
+          "description": "Active run IDs observed when preparing to retire this host.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ActiveRunsResult"
             }
           ]
         },
@@ -2614,6 +2655,7 @@
               "enum": [
                 "preflight",
                 "runs",
+                "activeRuns",
                 "capacity",
                 "capabilities",
                 "shutdown",
@@ -2924,6 +2966,13 @@
           "type": "string",
           "enum": [
             "runs"
+          ]
+        },
+        {
+          "description": "List the runs requiring shutdown consent.",
+          "type": "string",
+          "enum": [
+            "activeRuns"
           ]
         },
         {

@@ -98,6 +98,10 @@ async fn commands(session: &mut Session, edition: &str) {
     let scope = json!({"systemStartId":id,"source":started["result"]["source"]});
     session.send(json!({"op":"runs"})).await;
     session.send(json!({"op":"runs","page":{}})).await;
+    if edition == "0.7.0" {
+        let active = session.send(json!({"op":"activeRuns"})).await;
+        assert_eq!(active["result"]["systemStartIds"], json!([id]));
+    }
     session.send_line(r#"{"op":"bogus"}"#, true).await;
 
     // Start can reply before the first approval opens. The first page with an
@@ -166,6 +170,8 @@ async fn commands(session: &mut Session, edition: &str) {
         let report = session.send(json!({"op":"verify","query":scope})).await;
         assert_eq!(report["result"]["status"], "consistent", "{report}");
         session.send(json!({"op":"capacity"})).await;
+        let active = session.send(json!({"op":"activeRuns"})).await;
+        assert_eq!(active["result"]["systemStartIds"], json!([]));
         session.send(json!({"op":"usage","query":scope})).await;
     }
     session.send(json!({"op":"quit","approved":[]})).await;

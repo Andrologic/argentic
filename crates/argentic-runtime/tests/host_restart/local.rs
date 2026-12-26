@@ -435,6 +435,83 @@ async fn private_endpoint_refuses_collisions_and_truncated_commands() {
 }
 
 #[tokio::test]
+async fn shutdown_consent_covers_waits_and_approvals_created_by_other_clients() {
+    let mut flow = wait_flow(3_600_000);
+    flow["steps"]["review"]["next"]["yes"] = json!("later");
+    flow["steps"]["later"] = json!({"type":"wait","durationMs":3600000,"next":[]});
+    let temp = fixture_for_contract("agsdl-0.7.0", flow);
+    let root = temp.path();
+    let mut host = listen(root).await;
+    let mut operator = attach(root).await;
+    let mut producer = attach(root).await;
+    let active = json!({"op":"activeRuns"});
+    let (first, scope) = start(&mut producer).await;
+    let prompt = producer.approval(&scope, None).await;
+    producer.result(answer(&scope, &prompt, "delay")).await;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let view = operator.result(json!({"op":"inspect","query":scope})).await;
+            if view["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["value"]["waitDeadlineMs"].is_string())
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Missing active wait");
+    let before = operator.result(active.clone()).await;
+    assert_eq!(before, json!({"systemStartIds":[first["systemStartId"]]}));
+    let second = producer
+        .result(json!({"op":"start","requestId":"other",
+        "entry":{"deliveryId":"other","messageJson":"{}"}}))
+        .await;
+    let second_id = &second["receipt"]["identity"]["systemStartId"];
+    producer
+        .approval(
+            &json!({"systemStartId":second_id,"source":second["source"]}),
+            None,
+        )
+        .await;
+    drop(producer.input);
+    clean_exit(&mut producer.child).await;
+    let stale = operator
+        .send(json!({"op":"shutdown","approved":before["systemStartIds"]}))
+        .await;
+    assert_eq!(
+        stale["error"]["code"], "SHUTDOWN_ACTIVITY_CHANGED",
+        "{stale}"
+    );
+    assert_eq!(stale["shutdownStarted"], false);
+    let fresh = operator.result(active.clone()).await;
+    let mut expected = [
+        first["systemStartId"].as_str().unwrap(),
+        second_id.as_str().unwrap(),
+    ];
+    expected.sort();
+    assert_eq!(fresh["systemStartIds"], json!(expected));
+    operator
+        .result(json!({"op":"shutdown","approved":fresh["systemStartIds"]}))
+        .await;
+    assert_eq!(operator.result(active).await, json!({"systemStartIds":[]}));
+    assert_eq!(
+        operator
+            .result(json!({"op":"runs"}))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    operator.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut host).await;
+}
+
+#[tokio::test]
 async fn reconnecting_after_shutdown_reports_inspection_only_even_without_limits() {
     let temp = fixture(wait_flow(3_600_000));
     let root = temp.path();
@@ -460,6 +537,10 @@ async fn reconnecting_after_shutdown_reports_inspection_only_even_without_limits
     assert_eq!(greeting["shutdownStarted"], true);
     let mut observer = attach(root).await;
     let retired = observer.result(json!({"op":"capacity"})).await;
+    assert_eq!(
+        observer.result(json!({"op":"activeRuns"})).await,
+        json!({"systemStartIds":[]})
+    );
     assert_eq!(retired["shutdownStarted"], true);
     assert_eq!(retired["availableStartSlots"], 0);
     assert_eq!(retired["availableRunSlots"], 0);

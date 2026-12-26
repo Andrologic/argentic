@@ -1561,6 +1561,7 @@ Invalid commands leave the process available for another one.
 {"op":"runs"}
 {"op":"runs","page":{}}
 {"op":"runs","page":{"afterRequestId":"CURSOR"}}
+{"op":"activeRuns"}
 ```
 
 Use a fresh `requestId` for each new Start and a fresh `entry.deliveryId`
@@ -1582,6 +1583,17 @@ paged `runs` include the Start `requestId`. Put the previous `nextPage` or
 request IDs strictly after its cursor. Refresh from the beginning to pick up
 new Starts inserted before that cursor. Rust callers can use
 `Host::runs_page` or the original `Host::runs`.
+
+Use `activeRuns` before `shutdown` or `quit`. It returns
+`{"systemStartIds":["run-1","run-2"]}`, the sorted list of this host's runs
+that still require shutdown consent. This includes approvals, waits, paused
+runs and work awaiting physical retirement. The inventory can therefore
+include runs with no active agent. The lookup grants no consent. Review
+each identity and supply only the approved IDs in `approved`. The host
+checks the current inventory again under its admission locks. If new work
+requires consent it returns `SHUTDOWN_ACTIVITY_CHANGED`. Refresh the list
+and review the new runs before retrying. After successful shutdown,
+`activeRuns` returns an empty list and `runs` still shows the history.
 
 Retain the returned `receipt.identity.systemStartId` and the returned `source`.
 Replace `SYSTEM` and `SOURCE_OBJECT` below with those actual values. Never invent
@@ -1840,8 +1852,10 @@ The Rust embedding API is `Engine::control_run(&self, pool: &SqlitePool,
 request: OperatorRequest) -> Result<FlowReceipt030>`. The standalone
 `Host::control_run(&self, request: OperatorRequest)` returns the same
 receipt. Supply the exact scope from `inspect` and a request ID. Each
-distinct action gets a new ID. Retrying the same action and ID returns
-its original receipt. Before dispatch resumes after a lost commit
+distinct action gets a new ID. Retrying the same action and ID under a live
+owner returns its original receipt. After reopening a completed run there
+is no active owner. A control command can return `RUNTIME_UNAVAILABLE`.
+Use `inspect` to consult the retained outcome. Before dispatch resumes after a lost commit
 acknowledgement, the supervisor checks the exact durable control or delivery
 event. Changing the action under that ID returns `CONFLICT`. An
 `OPERATOR_TRANSITION` response means the action cannot

@@ -23,4 +23,5 @@
 {"result":{"response":{"finishedBy":"submit","results":{"amount":"9007199254740993123456789.0012300e+99","report":"\"0\""},"text":"coast-37"}}}
 {"result":{"response":{"finishedBy":"turnEnded","results":{},"text":null}}}
 {"result":{"response":null}}
+{"result":{"systemStartIds":["run-1","run-2"]}}
 {"result":{"changes":[{"kind":"humanOpened","recordedAtMs":"1798234800000","requestId":"approval1","sequence":"42"}],"cursor":{"scope":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"},"sequence":"42","stamp":"345da19aa3f7a16dbefeec1fb305c957"},"hasMore":false}}

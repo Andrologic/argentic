@@ -4,7 +4,8 @@ The first three `host-stdio-*.jsonl` fixtures originated on main at
 `f835be35462c3774a20a39b1d26e6153f1467538`. They now include an answer
 submitted with an `answerId`, its duplicate receipt and the conflict from a
 different answer using the same key. The invalid command message lists
-the supported operations. The 0.7.0 transcript also exercises verification,
+the supported operations. The 0.7.0 transcript also exercises the active
+run inventory before and after shutdown, along with verification,
 capacity and usage after shutdown.
 
 The binary test `output_tests::host_golden::stdio_matches_transcript` runs
