@@ -112,6 +112,29 @@ class OperatorCommands(unittest.TestCase):
                 client.locate(call, args)
             call.assert_called_once_with("lookupRun", requestId=args.request)
 
+    def test_withheld_records_cannot_prove_that_a_start_is_missing(self):
+        incomplete = {"runs": [], "nextPage": "a", "unavailableRuns": 1}
+        last = {"runs": [], "nextPage": None}
+        call = Mock(side_effect=[incomplete, last])
+        with self.assertRaisesRegex(RuntimeError, "Inventaire incomplet"):
+            client.lookup_from_inventory(call, "z")
+        known = {"runs": [{"requestId": "z"}], "nextPage": None}
+        self.assertEqual(client.lookup_from_inventory(Mock(side_effect=[incomplete, known]), "z"), known)
+        args = SimpleNamespace(action="start", request="z", entry_file=None)
+        call = Mock(return_value=dict(last, unavailableRuns=1))
+        with self.assertRaisesRegex(RuntimeError, "recherche"):
+            client.locate(call, args)
+        call.assert_called_once_with("lookupRun", requestId="z")
+
+    def test_checking_an_entry_during_shutdown_never_dispatches_start(self):
+        for runs in [[], [{"requestId": "z"}]]:
+            args = SimpleNamespace(action="start", request="z", entry_file="entry.json")
+            call = Mock(side_effect=[{"runs": runs, "nextPage": None}, {"shutdownStarted": True}])
+            with patch("builtins.open", return_value=io.BytesIO(b"{}")):
+                with self.assertRaisesRegex(RuntimeError, "status"):
+                    client.locate(call, args)
+            self.assertEqual([invocation.args[0] for invocation in call.call_args_list], ["lookupRun", "capacity"])
+
     def test_selecting_an_agent_never_falls_back_to_a_whole_run_control(self):
         run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}
         activation = '["run","work",0]'

@@ -163,6 +163,13 @@ async fn example_operator_controls_are_explicit_and_retry_only_the_same_input() 
         terminal.contains("cancelled") && terminal.contains("décision annulée"),
         "{terminal}"
     );
+    observer
+        .result(json!({"op":"shutdown","approved":[]}))
+        .await;
+    std::fs::write(&entry, message).unwrap();
+    client(&launch, false).await;
+    assert_eq!(client(&["start", "demo"], true).await, first);
+    assert!(client(&status, true).await.contains("cancelled"));
     observer.result(json!({"op":"quit","approved":[]})).await;
     clean_exit(&mut host).await;
 

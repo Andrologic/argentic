@@ -85,11 +85,15 @@ def preparation_error(error):
 def lookup_from_inventory(call, request):
     """Un serveur en cours de travail peut précéder la commande lookupRun."""
     page = {}
+    incomplete = False
     while True:
         result = call("runs", page=page)
+        incomplete = incomplete or bool(result.get("unavailableRuns"))
         matches = [run for run in result["runs"] if run["requestId"] == request]
         after = result["nextPage"]
         if matches or after is None:
+            if incomplete and not matches:
+                raise RuntimeError("Inventaire incomplet. Impossible de confirmer l’absence de ce démarrage.")
             return {"runs": matches, "nextPage": None}
         if "afterRequestId" in page and after <= page["afterRequestId"]:
             raise RuntimeError("Le curseur de l’inventaire n’avance plus.")
@@ -150,19 +154,19 @@ def locate(call, args):
         entry["messageJson"] = data.decode("utf-8")
     result = call("lookupRun", requestId=args.request)
     runs = result["runs"]
-    if (result.get("nextPage") is not None or len(runs) > 1
+    if (result.get("unavailableRuns") or result.get("nextPage") is not None or len(runs) > 1
             or (runs and runs[0]["requestId"] != args.request)):
         raise RuntimeError("La recherche ne correspond pas à cette demande de démarrage.")
-    if runs:
-        if args.entry_file is not None:
-            # Seul l’hôte conserve le message d’origine et peut
-            # vérifier que cette nouvelle soumission est identique.
-            return call("start", requestId=args.request, entry=entry)
+    if runs and args.entry_file is None:
         return runs[0]
     if args.action != "start":
         raise RuntimeError("Exécution introuvable. Vérifiez le répertoire et l’identifiant.")
     if call("capacity").get("shutdownStarted"):
-        raise RuntimeError("Cet hôte en cours d’arrêt accepte uniquement la consultation.")
+        raise RuntimeError("Cet hôte en cours d’arrêt accepte uniquement la consultation. Utilisez status.")
+    if runs:
+        # Seul l’hôte conserve le message d’origine et peut
+        # vérifier que cette nouvelle soumission est identique.
+        return call("start", requestId=args.request, entry=entry)
     report = call("preflight", entry=entry)
     if not (report["static"]["valid"] and report["runtime"]["supported"]
             and report["entryValidation"]["shapeValid"]):

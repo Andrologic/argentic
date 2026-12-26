@@ -120,6 +120,11 @@ Un nouvel envoi de fichier avec la même clé de démarrage doit reproduire
 ce texte à l’identique. Pour consulter une exécution, seul son identifiant
 est nécessaire.
 
+Ce client donne la même valeur à `requestId` et à `deliveryId`. Si un
+autre client a utilisé deux identifiants distincts, renvoyez sa commande
+JSONL d’origine pour vérifier le message. Pendant l’arrêt de l’hôte,
+utilisez `status` ou `start` sans fichier pour relire le reçu existant.
+
 ```sh
 printf '%s\n' '{"resources":{"dossier":{"value":{"ville":"Lyon"}}}}' > "$data/entree-3.json"
 client start essai-3 --entry-file "$data/entree-3.json"
@@ -227,6 +232,12 @@ Ces commandes ne créent jamais d’exécution. `start` réutilise aussi une ex�
 existante pour cette clé. Pour une nouvelle revue, choisissez une clé neuve.
 Le client relit un instantané cohérent par `changes`, attend les changements
 par `subscribe` et renouvelle sa vue après une notification pertinente.
+
+Si une clé ne correspond plus au reçu enregistré, l’hôte refuse la
+recherche avec `CORRELATION`. Ne relancez pas le travail sous une autre
+clé. Préservez le répertoire de données et consultez les exécutions
+encore disponibles. Dans les réponses paginées, `unavailableRuns`
+compte les enregistrements écartés sur la page courante.
 
 Le client nomme les douze premières étapes actives et regroupe les autres
 par état. Un agent en attente d’admission peut déjà avoir la phase
