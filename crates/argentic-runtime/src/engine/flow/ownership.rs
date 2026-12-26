@@ -244,6 +244,10 @@ async fn check_occurrence(
 }
 
 impl Authority030 for Authority<'_> {
+    fn wait_wall_time_ms(&self) -> Option<u64> {
+        self.runtime.humans.clock().wall_now_ms()
+    }
+
     fn owner<'a>(
         &'a self,
         db: &'a mut SqliteConnection,
@@ -401,8 +405,16 @@ impl Authority030 for Authority<'_> {
     ) -> CheckFuture<'a> {
         Box::pin(async move {
             self.owner(db, &effect.identity).await?;
-            if let FlowEffectKind030::PrepareRoute { reference, .. } = &effect.kind {
-                let row = sqlx::query("SELECT p.native_receipt_id,p.reference_json,s.preparation_effect_id FROM engine_flow030_preparations p JOIN engine_flow030_route_source_attestations s ON s.system_id=p.system_id AND s.invocation_id=p.invocation_id AND s.prepare_id=p.prepare_id WHERE p.system_id=? AND p.invocation_id=? AND p.prepare_id=? AND p.owner_epoch=? AND p.generation=? AND s.owner_epoch=p.owner_epoch AND s.generation=p.generation")
+            if let FlowEffectKind030::PrepareRoute {
+                reference,
+                producer,
+            } = &effect.kind
+            {
+                let row = sqlx::query(
+                    "SELECT p.native_receipt_id,p.reference_json,s.preparation_effect_id,s.owner_epoch,s.generation
+                     FROM engine_flow030_preparations p JOIN engine_flow030_route_source_attestations s
+                       USING(system_id,invocation_id,prepare_id,producer_json,source_json)
+                     WHERE p.system_id=? AND p.invocation_id=? AND p.prepare_id=? AND p.owner_epoch=? AND p.generation=?")
                     .bind(&effect.identity.system_start_id).bind(&effect.identity.flow_invocation_id)
                     .bind(&reference.prepare_id).bind(&self.owner.owner_epoch).bind(self.lease.generation())
                     .fetch_optional(&mut *db).await?.ok_or(StoreError030::Authority)?;
@@ -412,6 +424,14 @@ impl Authority030 for Authority<'_> {
                     || row.try_get::<&str, _>("reference_json")?
                         != serde_json::to_string(reference)?
                     || receipt != &expected
+                    || !super::wait::route_owner_matches(
+                        db,
+                        reference,
+                        producer,
+                        (row.try_get("owner_epoch")?, row.try_get("generation")?),
+                        (&self.owner.owner_epoch, self.lease.generation()),
+                    )
+                    .await?
                 {
                     return Err(StoreError030::Authority);
                 }

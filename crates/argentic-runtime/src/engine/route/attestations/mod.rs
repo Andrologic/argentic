@@ -684,8 +684,15 @@ impl RouteAttestor030 {
         let native_receipt_id: String = row.try_get("native_receipt_id")?;
         require(
             row.try_get::<&str, _>("preparation_effect_id")? == effect_id
-                && row.try_get::<&str, _>("owner_epoch")? == self.owner.owner_epoch
-                && row.try_get::<&str, _>("generation")? == self.generation
+                && crate::engine::flow::wait::route_owner_matches(
+                    tx,
+                    reference,
+                    &producer,
+                    (row.try_get("owner_epoch")?, row.try_get("generation")?),
+                    (&self.owner.owner_epoch, &self.generation),
+                )
+                .await
+                .map_err(verification_error)?
                 && row.try_get::<&str, _>("capture_sha256")? == sha(&serde_json::to_vec(capture)?)
                 && !native_receipt_id.is_empty()
                 && row.try_get::<&str, _>("receipt_kind")? == kind.receipt_kind()

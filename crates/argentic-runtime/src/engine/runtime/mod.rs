@@ -145,6 +145,14 @@ pub(crate) async fn drain_effects030(
         let Some(effect) =
             next_effect030(&inspection, |id| driver.owns_effect(id), starts_allowed)?
         else {
+            // Reconcile and dispatch existing durable effects before
+            // considering an overdue timer, including on the first pass.
+            if flow::wait::remaining(host.flow030(), &inspection.flow.state)
+                .is_some_and(|delay| delay.is_zero())
+                && flow::wait::wake_due(host, pool, owner, &inspection.capture.identity).await?
+            {
+                continue;
+            }
             return Ok(Some(inspection.flow));
         };
         match &effect.kind {
@@ -1071,6 +1079,10 @@ pub(crate) async fn supervise_with_steer_port030(
             Some(clock) => clock.next_wake().await?,
             None => None,
         };
+        let deadline = deadline
+            .into_iter()
+            .chain(flow::wait::remaining(host.flow030(), &view.state))
+            .min();
         tokio::select! {
             _ = cancel.cancelled() => (),
             changed = wake.changed() => { changed.map_err(|_| failure("INTERRUPTED", "runtime", "Supervisor wake channel closed"))?; },

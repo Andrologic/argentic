@@ -1108,6 +1108,7 @@ mod outbox;
 mod ownership;
 pub(crate) mod recovery;
 pub(crate) mod route_preparation;
+pub(crate) mod wait;
 
 #[cfg(test)]
 pub(crate) use commit::apply_native_event;

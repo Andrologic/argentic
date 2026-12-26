@@ -189,6 +189,10 @@ enum KindRead {
         #[serde(with = "PreparedRead")]
         result: PreparedResult030,
     },
+    Wake {
+        activation_id: String,
+        now_ms: u64,
+    },
     SteerConsumed {
         effect_id: String,
         work: WorkRef030,
@@ -626,6 +630,10 @@ async fn verify_flow(
         let result = (|| {
             let diagnostic: Option<String> = row.try_get("diagnostic_json").map_err(storage)?;
             let receipt: Option<String> = row.try_get("receipt_json").map_err(storage)?;
+            let accepted = receipt
+                .as_deref()
+                .map(|raw| parse::<FlowReceipt030>("event.receipt", raw))
+                .transpose()?;
             let raw: &str = row.try_get("event_json").map_err(storage)?;
             let event = parse::<ReadEvent>("event", raw)?.0;
             equal("event.id", &event_id, &event.event_id)?;
@@ -660,10 +668,13 @@ async fn verify_flow(
             // executable must return a negative verdict even for such captures.
             let was_stopping = state.stopping;
             let reduced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if receipt.is_some() {
+                if let Some(record) = &accepted {
                     let empty = FlowState030::new(state.identity.clone());
                     let before = std::mem::replace(&mut state, empty);
-                    argentic_core::flow::reduce_owned(&plan, before, &event)
+                    match record.wait_started_at_ms {
+                        Some(at) => argentic_core::flow::reduce_owned_at(&plan, before, &event, at),
+                        None => argentic_core::flow::reduce_owned(&plan, before, &event),
+                    }
                 } else {
                     reduce(&plan, &state, &event)
                 }
@@ -712,12 +723,8 @@ async fn verify_flow(
                 }
             };
             equal("event.diagnostic", &None::<String>, &diagnostic)?;
-            let receipt: FlowReceipt030 = parse(
-                "event.receipt",
-                receipt
-                    .as_deref()
-                    .ok_or_else(|| mismatch("event.receipt", "accepted event", Value::Null))?,
-            )?;
+            let receipt =
+                accepted.ok_or_else(|| mismatch("event.receipt", "accepted event", Value::Null))?;
             if index == 0 && request.entry.is_some() {
                 equal(
                     "start.receipt.enter",

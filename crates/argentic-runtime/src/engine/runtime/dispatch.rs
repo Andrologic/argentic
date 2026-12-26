@@ -97,6 +97,25 @@ pub(crate) async fn dispatch_source_route030(
     use crate::engine::route::attestations::SourceOwnershipKind030;
     match (ownership, source.ownership_kind()) {
         (SourceOwnership030::Host, SourceOwnershipKind030::Host) => {}
+        (SourceOwnership030::Host, SourceOwnershipKind030::Agent) => {
+            if crate::engine::route::verifier::wait_source_origin_tx(
+                &mut tx,
+                &capture,
+                reference,
+                source.producer(),
+                &source.source_only_material().source_json,
+            )
+            .await
+            .map_err(|_| failure("AUTHORITY", "route", "Wait producer proof differs"))?
+            .is_none()
+            {
+                return Err(failure(
+                    "CORRELATION",
+                    "route",
+                    "Agent route requires its joined producer or a verified wait continuation",
+                ));
+            }
+        }
         (SourceOwnership030::Agent(_), SourceOwnershipKind030::Agent) => {}
         (SourceOwnership030::Join, SourceOwnershipKind030::Join) => {}
         (ownership, SourceOwnershipKind030::Call) => {
@@ -110,7 +129,19 @@ pub(crate) async fn dispatch_source_route030(
             .await
             .map_err(|_| failure("AUTHORITY", "route", "Call source receipt differs"))?;
             let authorized = match ownership {
-                SourceOwnership030::Host => receipt.not_started(),
+                SourceOwnership030::Host => {
+                    receipt.not_started()
+                        || crate::engine::route::verifier::wait_source_origin_tx(
+                            &mut tx,
+                            &capture,
+                            reference,
+                            source.producer(),
+                            &source.source_only_material().source_json,
+                        )
+                        .await
+                        .map_err(|_| failure("AUTHORITY", "route", "Wait call proof differs"))?
+                        .is_some()
+                }
                 SourceOwnership030::RecoveredCall(proof) => proof.matches(reference, &receipt)?,
                 SourceOwnership030::Call(joined) => {
                     joined.attempt().owner_epoch() == owner.owner_epoch

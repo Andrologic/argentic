@@ -17,6 +17,11 @@ use tokio_util::sync::CancellationToken;
 /// Durable epoch milliseconds. Persisted origins remain comparable after restart.
 pub(crate) trait Clock030: Send + Sync {
     fn now_ms(&self) -> u64;
+    /// Waits count offline time and follow wall-clock corrections. Other
+    /// deadlines continue to use the monotonic process clock.
+    fn wall_now_ms(&self) -> Option<u64> {
+        Some(self.now_ms())
+    }
 }
 pub(crate) struct MonotoneClock030 {
     origin: u64,
@@ -36,6 +41,15 @@ impl Default for MonotoneClock030 {
     }
 }
 impl Clock030 for MonotoneClock030 {
+    fn wall_now_ms(&self) -> Option<u64> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .try_into()
+            .ok()
+    }
+
     fn now_ms(&self) -> u64 {
         self.origin
             .checked_add(

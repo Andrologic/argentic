@@ -26,6 +26,8 @@ use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
 
 mod path_failure;
+mod wait;
+pub(crate) use wait::wait_source_origin_tx;
 
 type Verified<T> = std::result::Result<T, StoreError030>;
 fn require(value: bool) -> Verified<()> {
@@ -170,8 +172,14 @@ impl SqlRouteMaterialVerifier030 {
         let row = sqlx::query("SELECT preparation_effect_id,owner_epoch,generation,capture_sha256,native_receipt_id,receipt_kind,work_event_id,producer_json,source_json FROM engine_flow030_route_source_attestations WHERE system_id=? AND invocation_id=? AND prepare_id=?")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&reference.prepare_id).fetch_optional(&mut *db).await?.ok_or(StoreError030::Authority)?;
         require(
-            row.try_get::<&str, _>("owner_epoch")? == self.owner.owner_epoch
-                && row.try_get::<&str, _>("generation")? == self.generation
+            crate::engine::flow::wait::route_owner_matches(
+                db,
+                reference,
+                producer,
+                (row.try_get("owner_epoch")?, row.try_get("generation")?),
+                (&self.owner.owner_epoch, &self.generation),
+            )
+            .await?
                 && row.try_get::<&str, _>("capture_sha256")? == capture_sha
                 && !row.try_get::<&str, _>("native_receipt_id")?.is_empty(),
         )?;
@@ -212,16 +220,16 @@ impl SqlRouteMaterialVerifier030 {
             let event_id: &str = row
                 .try_get::<Option<&str>, _>("work_event_id")?
                 .ok_or(StoreError030::Authority)?;
-            verify_accepted_work(
-                db,
-                capture,
-                producer,
-                &source,
-                event_id,
-                &self.owner,
-                &self.generation,
-            )
-            .await?;
+            let historical =
+                wait_source_origin_tx(db, capture, reference, producer, &material.source_json)
+                    .await?;
+            let (owner, generation) = historical
+                .as_ref()
+                .map_or((&self.owner, &self.generation), |(owner, generation)| {
+                    (owner, generation)
+                });
+            verify_accepted_work(db, capture, producer, &source, event_id, owner, generation)
+                .await?;
         } else {
             require(
                 row.try_get::<Option<&str>, _>("work_event_id")?.is_none()

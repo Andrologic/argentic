@@ -321,6 +321,27 @@ async fn restartable_effects(
             ..
         } = &effect.kind
         else {
+            if let FlowEffectKind030::PrepareRoute {
+                reference,
+                producer,
+            } = &effect.kind
+            {
+                if status == "pending"
+                    && effect_epoch == epoch
+                    && handoff.is_none()
+                    && plan.versions.contract == argentic_core::AGSDL_070
+                    && state.preparations.iter().any(|entry| {
+                        entry.reference == *reference
+                            && entry.producer == *producer
+                            && entry.status == "pending"
+                    })
+                    && super::wait::emitted_by_wake(db, reference, producer)
+                        .await
+                        .map_err(super::store_error)?
+                {
+                    continue;
+                }
+            }
             if status == "pending"
                 && effect_epoch == epoch
                 && handoff.is_none()
@@ -356,9 +377,51 @@ async fn restartable_effects(
         if status == "pending"
             && effect_epoch == epoch
             && handoff.is_none()
-            && occurrence.is_none()
             && !row.try_get::<bool, _>("call_reserved")?
         {
+            if let Some(occurrence) = occurrence {
+                // A crash after Prepared but before Start leaves a recipient
+                // bound to its old occurrence. Prove it has never been used.
+                let Some(prepare_id) = state
+                    .preparation_receipts
+                    .get(&occurrence.native_receipt_id)
+                else {
+                    return Ok(None);
+                };
+                let Some(preparation) = state.preparations.iter().find(|p| {
+                    p.reference.prepare_id == *prepare_id
+                        && p.status == "consumed"
+                        && Some(&p.producer) == activation.producer.as_ref()
+                }) else {
+                    return Ok(None);
+                };
+                if plan.versions.contract != argentic_core::AGSDL_070
+                    || activation.occurrence.as_ref() != Some(occurrence)
+                    || !super::wait::emitted_by_wake(
+                        db,
+                        &preparation.reference,
+                        &preparation.producer,
+                    )
+                    .await
+                    .map_err(super::store_error)?
+                {
+                    return Ok(None);
+                }
+                let admitted: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM engine_flow030_work_admissions
+                     WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)
+                     OR EXISTS(SELECT 1 FROM engine_flow030_clock_works
+                     WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)",
+                )
+                .bind(&id.system_start_id)
+                .bind(&id.flow_invocation_id)
+                .bind(effect_id)
+                .fetch_one(&mut *db)
+                .await?;
+                if admitted {
+                    return Ok(None);
+                }
+            }
             continue;
         }
         // The reducer tracks approval waiters as physical for Stop. The native

@@ -51,6 +51,10 @@ impl<'a> NativeCallAuthority030<'a> {
     }
 }
 impl Authority030 for NativeCallAuthority030<'_> {
+    fn wait_wall_time_ms(&self) -> Option<u64> {
+        self.flow_authority().wait_wall_time_ms()
+    }
+
     fn owner<'a>(
         &'a self,
         db: &'a mut SqliteConnection,

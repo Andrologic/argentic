@@ -131,15 +131,32 @@ pub(crate) async fn check_persisted_occurrence(
     generation: &str,
 ) -> std::result::Result<String, StoreError030> {
     let ordinal = i64::try_from(occurrence.target_ordinal).map_err(|_| StoreError030::Authority)?;
-    let row = sqlx::query("SELECT p.provenance_json,r.source_json,r.producer_json,r.owner_epoch,r.generation FROM engine_flow030_occurrence_provenance p JOIN engine_flow030_preparations r USING(system_id,invocation_id,native_receipt_id) WHERE p.system_id=? AND p.invocation_id=? AND p.native_receipt_id=? AND p.target_ordinal=? AND p.item_index=?")
+    let row = sqlx::query("SELECT p.provenance_json,r.source_json,r.producer_json,r.owner_epoch,r.generation,r.reference_json FROM engine_flow030_occurrence_provenance p JOIN engine_flow030_preparations r USING(system_id,invocation_id,native_receipt_id) WHERE p.system_id=? AND p.invocation_id=? AND p.native_receipt_id=? AND p.target_ordinal=? AND p.item_index=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&occurrence.native_receipt_id).bind(ordinal).bind(&occurrence.item_index).fetch_optional(&mut *db).await?.ok_or(StoreError030::Authority)?;
     let raw: String = row.try_get("provenance_json")?;
     let proof: OccurrenceProvenance030 = serde_json::from_str(&raw)?;
     let producer: Producer030 = serde_json::from_str(row.try_get::<&str, _>("producer_json")?)?;
     let source: Value = argentic_core::durable_json::value(row.try_get::<&str, _>("source_json")?)?;
-    if row.try_get::<String, _>("owner_epoch")? != owner_epoch
-        || row.try_get::<String, _>("generation")? != generation
-        || proof.occurrence != *occurrence
+    let recorded = (
+        row.try_get::<&str, _>("owner_epoch")?,
+        row.try_get::<&str, _>("generation")?,
+    );
+    if recorded != (owner_epoch, generation) {
+        let reference: PrepareRef030 = serde_json::from_str(row.try_get("reference_json")?)?;
+        if reference.identity != *id
+            || !super::wait::route_owner_matches(
+                db,
+                &reference,
+                &producer,
+                recorded,
+                (owner_epoch, generation),
+            )
+            .await?
+        {
+            return Err(StoreError030::Authority);
+        }
+    }
+    if proof.occurrence != *occurrence
         || proof.producer != producer
         || sender.as_ref() != Some(&producer)
         || proof.source != source
@@ -459,9 +476,25 @@ pub(crate) async fn apply_route_preparation<V: RouteMaterialVerifier030>(
     }
     let id = &job.reference.identity;
     let event_id = format!("prepared:{}", job.receipt_id);
-    let preparation_effect_id: String = sqlx::query_scalar("SELECT preparation_effect_id FROM engine_flow030_route_source_attestations WHERE system_id=? AND invocation_id=? AND prepare_id=? AND owner_epoch=? AND generation=?")
+    let source = sqlx::query("SELECT preparation_effect_id,owner_epoch,generation FROM engine_flow030_route_source_attestations WHERE system_id=? AND invocation_id=? AND prepare_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&job.reference.prepare_id)
-        .bind(&job.owner.owner_epoch).bind(&job.generation).fetch_one(&mut *tx).await?;
+        .fetch_optional(&mut *tx).await?.ok_or_else(refused)?;
+    if !super::wait::route_owner_matches(
+        &mut tx,
+        &job.reference,
+        &job.producer,
+        (
+            source.try_get("owner_epoch")?,
+            source.try_get("generation")?,
+        ),
+        (&job.owner.owner_epoch, &job.generation),
+    )
+    .await
+    .map_err(store_error)?
+    {
+        return Err(refused());
+    }
+    let preparation_effect_id: String = source.try_get("preparation_effect_id")?;
     let existing = sqlx::query("SELECT native_receipt_id,owner_epoch,generation,reference_json,producer_json,source_json,content_receipts_json,result_json FROM engine_flow030_preparations WHERE system_id=? AND invocation_id=? AND prepare_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&job.reference.prepare_id).fetch_optional(&mut *tx).await?;
     let expected_revision;

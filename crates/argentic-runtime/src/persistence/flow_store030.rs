@@ -1,9 +1,9 @@
 //! Durable reducer boundary. Only the native host may construct events or implement
 //! authority checks. Every entry point requires an existing BEGIN IMMEDIATE transaction.
 use super::flow030::{
-    reduce_owned_detached, EventRecord030, FlowEffect030, FlowEffectKind030, FlowEvent030,
-    FlowEventKind030, FlowIdentity030, FlowInputError030, FlowPlan030, FlowReceipt030,
-    FlowState030,
+    reduce_owned_detached, reduce_owned_detached_at, EventRecord030, FlowEffect030,
+    FlowEffectKind030, FlowEvent030, FlowEventKind030, FlowIdentity030, FlowInputError030,
+    FlowPlan030, FlowReceipt030, FlowState030,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -39,6 +39,12 @@ impl From<serde_json::Error> for StoreError030 {
 /// read their authoritative rows on `db`, in the caller's immediate transaction.
 /// `effect` verifies receipt, full occurrence, recipient, digest and provenance.
 pub trait Authority030 {
+    /// Only native event writers can admit a new durable wait. Stop and
+    /// cleanup authorities can still finish a run without a working clock.
+    fn wait_wall_time_ms(&self) -> Option<u64> {
+        None
+    }
+
     fn owner<'a>(
         &'a self,
         db: &'a mut SqliteConnection,
@@ -398,7 +404,14 @@ pub(crate) async fn apply_tx<A: Authority030>(
         return Err(StoreError030::Authority);
     }
     let plan: FlowPlan030 = serde_json::from_str(&plan_json)?;
-    let mut transition = match reduce_owned_detached(&plan, state, event) {
+    let at = (plan.versions.contract == argentic_core::AGSDL_070)
+        .then(|| authority.wait_wall_time_ms())
+        .flatten();
+    let reduced = match at {
+        Some(at) => reduce_owned_detached_at(&plan, state, event, at),
+        None => reduce_owned_detached(&plan, state, event),
+    };
+    let mut transition = match reduced {
         Ok(t) => t,
         Err(FlowInputError030::UnspecifiedSharedCancellation {
             closing_join,
