@@ -57,6 +57,14 @@ imprévu du processus. Le temps hors ligne compte. Au réveil, les sélections
 Les instructions gardent leur provenance. Une erreur déjà prise en charge
 peut ainsi continuer par la route normale d’une attente.
 
+Après une approbation, les sélections lisent la valeur de chaque ressource
+intégrée au message. Ainsi, pour une ressource `guide` déclarée avec
+`{"value":{"city":"Lyon"}}`, le chemin `["message","resources","guide","city"]`
+donne `"Lyon"`. Cette règle vaut pour `from`, `each` et les arguments MCP
+`path`, y compris après une attente. Un champ `value` présent dans les données
+reste accessible sous ce nom. Le message affiché et retransmis par défaut
+conserve la source et son type de média.
+
 Dans une distribution parallèle, le chemin en attente conserve sa place
 sous la limite `concurrency`. Une jonction avec `remaining: "stop"` retire
 le réveil de la branche annulée. Avec `finish` ou `wait`, la branche peut

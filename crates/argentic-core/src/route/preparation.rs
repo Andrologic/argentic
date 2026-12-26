@@ -474,7 +474,11 @@ fn prepare(
             }
         }
     }
-    let batches = match route::preflight_expansion(&targets, &typed_source)? {
+    let contract = get(&plan, "versions")
+        .and_then(|v| get(v, "contract"))
+        .and_then(E::as_str);
+    let output = messages::RouteOutput::decode(&typed_source, contract)?;
+    let batches = match route::preflight_expansion(&targets, &typed_source, &output)? {
         Expansion::Failed {
             target_index,
             error_json,
@@ -499,8 +503,6 @@ fn prepare(
     };
     let mut prepared = vec![];
     let mut provenance = vec![];
-    // The source output is decoded once, on first delivery, for all items.
-    let mut output: Option<E> = None;
     // Exact encoded size of the result, charged as each part is prepared.
     // Every occurrence repeats the source and producer, so a large fan-out
     // grows the result by their size for each item.
@@ -612,12 +614,9 @@ fn prepare(
                         .as_deref_mut()
                         .map(|r| r as &mut dyn messages::CapturedSource),
                 };
-                if output.is_none() {
-                    output = Some(exact::decode(&typed_source.output_json)?);
-                }
                 let resolved = messages::resolve_route_message_decoded(
                     document_object,
-                    output.as_ref().expect("decoded source output"),
+                    &output,
                     target,
                     &typed_source,
                     &item,

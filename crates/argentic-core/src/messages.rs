@@ -42,6 +42,81 @@ pub(crate) struct ResolvedMessage {
     pub(crate) message_json: String,
     pub(crate) prompt_provenance: PromptProvenance,
 }
+
+/// AgSDL approvals expose resource values to selectors. The native receipt
+/// keeps their content sources for display, default delivery and attestation.
+/// Only visit output slots of a join, never an item or a user's nested JSON.
+pub(crate) fn project_approval_resources(output: &mut Value) -> bool {
+    let mut pending = vec![output];
+    let mut changed = false;
+    while let Some(output) = pending.pop() {
+        let Value::Object(result) = output else {
+            continue;
+        };
+        if result.contains_key("outcome") {
+            if let Some(Value::Object(branches)) = result.get_mut("branches") {
+                for branch in branches.values_mut() {
+                    match branch {
+                        Value::Array(outputs) => pending.extend(outputs),
+                        _ => pending.push(branch),
+                    }
+                }
+            }
+            continue;
+        }
+        if !result.contains_key("choice") || !result.contains_key("comment") {
+            continue;
+        }
+        let Some(Value::Object(message)) = result.get_mut("message") else {
+            continue;
+        };
+        let Some(Value::Object(resources)) = message.get_mut("resources") else {
+            continue;
+        };
+        for resource in resources.values_mut() {
+            let Value::Object(source) = resource else {
+                continue;
+            };
+            if let Some(value) = source.get_mut("value") {
+                // Extract exactly one inline layer. A literal "value" or
+                // "uri" key in that data remains part of the selected data.
+                *resource = std::mem::replace(value, Value::Null);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Decode once per route, including fan-out. Only a default approval
+/// delivery needs the original message with media types and source records.
+pub(crate) struct RouteOutput {
+    pub(crate) selected: Value,
+    approved_message: Option<Value>,
+}
+
+impl RouteOutput {
+    pub(crate) fn decode(source: &RouteSource, contract: Option<&str>) -> Result<Self> {
+        let mut selected = exact::decode(&source.output_json)?;
+        let mut approved_message = None;
+        if contract == Some(crate::AGSDL_070)
+            && matches!(source.kind, SourceKind::Approval | SourceKind::Join)
+        {
+            if source.kind == SourceKind::Approval {
+                approved_message = selected
+                    .as_object()
+                    .and_then(|o| o.get("message"))
+                    .map(clone);
+            }
+            project_approval_resources(&mut selected);
+        }
+        Ok(Self {
+            selected,
+            approved_message,
+        })
+    }
+}
+
 /// Raw traversal deliberately has no item namespace.
 pub(crate) fn read_path(current: &Value, path: &Value) -> Result<Value> {
     let Some(parts) = path.as_array() else {
@@ -100,7 +175,7 @@ pub(crate) fn read_path(current: &Value, path: &Value) -> Result<Value> {
     Ok(clone(value))
 }
 pub(crate) fn select_value(
-    output_json: &str,
+    output: &Value,
     path_json: &str,
     item: &ItemContext,
     metadata: &[ResultMetadata],
@@ -118,10 +193,10 @@ pub(crate) fn select_value(
                 &Value::Array(path[1..].iter().map(clone).collect()),
             )?
         } else {
-            read_path(&exact::decode(output_json)?, &path_value)?
+            read_path(output, &path_value)?
         }
     } else {
-        read_path(&exact::decode(output_json)?, &path_value)?
+        read_path(output, &path_value)?
     };
     let mut result = None;
     if !from_item {
@@ -328,7 +403,7 @@ impl Resolver<'_, '_, '_> {
         }
     }
     fn selected_resource(&self, path: &str, override_media: Option<&Value>) -> Result<Value> {
-        let selected = select_value(&self.source.output_json, path, self.item, self.metadata)?;
+        let selected = select_value(self.output, path, self.item, self.metadata)?;
         let mut resource = match selected {
             SelectedValue::File { source_json, .. } => exact::decode(&source_json)?,
             SelectedValue::Inline {
@@ -446,8 +521,9 @@ pub(crate) fn resolve_route_message_in_document(
     item: &ItemContext,
     content: &mut CapturedContent<'_>,
 ) -> Result<ResolvedMessage> {
-    resolve_route_message_using(
-        DeliveryDocument::Parsed(document),
+    resolve_route_message_decoded(
+        document,
+        &RouteOutput::decode(source, document.get("contract").and_then(Value::as_str))?,
         target,
         source,
         item,
@@ -459,31 +535,7 @@ pub(crate) fn resolve_route_message_in_document(
 /// so a fan-out decodes each of them once per batch rather than once per item.
 pub(crate) fn resolve_route_message_decoded(
     document: &Object,
-    output: &Value,
-    target: &RouteTarget,
-    source: &RouteSource,
-    item: &ItemContext,
-    content: &mut CapturedContent<'_>,
-) -> Result<ResolvedMessage> {
-    resolve_route_message_using(
-        DeliveryDocument::Decoded { document, output },
-        target,
-        source,
-        item,
-        content,
-    )
-}
-
-enum DeliveryDocument<'a> {
-    Parsed(&'a Object),
-    Decoded {
-        document: &'a Object,
-        output: &'a Value,
-    },
-}
-
-fn resolve_route_message_using(
-    document: DeliveryDocument<'_>,
+    decoded: &RouteOutput,
     target: &RouteTarget,
     source: &RouteSource,
     item: &ItemContext,
@@ -507,18 +559,7 @@ fn resolve_route_message_using(
     if !["agent", "approval", "compose"].contains(&exact::text(step.get("type"), "")?) {
         return fail("ROUTES", "", "This target receives no message.");
     }
-    let (document, supplied_output) = match document {
-        DeliveryDocument::Parsed(document) => (document, None),
-        DeliveryDocument::Decoded { document, output } => (document, Some(output)),
-    };
-    let decoded_output;
-    let output_value = match supplied_output {
-        Some(output) => output,
-        None => {
-            decoded_output = exact::decode(&source.output_json)?;
-            &decoded_output
-        }
-    };
+    let output_value = &decoded.selected;
     let output = exact::record(Some(output_value), "")?;
     let metadata = result_metadata(document, source)?;
     let mut r = Resolver {
@@ -613,7 +654,13 @@ fn resolve_route_message_using(
                 message
             }
             SourceKind::Approval => {
-                let raw = exact::record(output.get("message"), "")?;
+                let raw = exact::record(
+                    decoded
+                        .approved_message
+                        .as_ref()
+                        .or_else(|| output.get("message")),
+                    "",
+                )?;
                 let mut message =
                     Object::from_entries(raw.iter().map(|(k, v)| (k.to_owned(), clone(v))));
                 if message.contains_key("prompt") {
@@ -752,11 +799,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_070_inspects_inline_sources_in_approved_join_outputs() {
+        let approval = serde_json::json!({"choice":"go", "comment":"", "message":{
+            "resources":{
+                "value":{"value":{"value":null, "uri":"literal"}},
+                "file":{"uri":"doc.txt","mediaType":"text/plain"},
+                "empty":{"value":null}
+            }
+        }});
+        let branch = serde_json::json!({"outcome":"done", "branches":{
+            "nested":{"outcome":"done", "branches":{"approvals":[approval]}},
+            "call":{"outcome":"passed","data":approval},
+            "agent":{"text":"", "results":{"notes":approval}}
+        }});
+        let source = RouteSource {
+            terminal_id: "joined".into(),
+            producer_step: Some(vec!["join".into()]),
+            producer_agent: None,
+            kind: SourceKind::Join,
+            output_json: branch.to_string(),
+            provenance: Default::default(),
+        };
+        for contract in [
+            crate::AGSDL_030,
+            crate::AGSDL_040,
+            crate::AGSDL_050,
+            crate::RUN_INPUT_PROTOTYPE,
+        ] {
+            let output = RouteOutput::decode(&source, Some(contract)).unwrap();
+            assert_eq!(exact::encode(&output.selected), source.output_json);
+        }
+        let output = RouteOutput::decode(&source, Some(crate::AGSDL_070)).unwrap();
+        let mut expected = branch;
+        expected["branches"]["nested"]["branches"]["approvals"][0]["message"]["resources"] = serde_json::json!({
+            "value":{"value":null, "uri":"literal"},
+            "file":{"uri":"doc.txt","mediaType":"text/plain"},
+            "empty":null
+        });
+        assert_eq!(exact::encode(&output.selected), expected.to_string());
+    }
+
+    #[test]
     fn structured_json_result_is_selected_inline() {
         let path = r#"["result"]"#;
         let metadata = ResultMetadata::declared(path.into(), "application/+json".into());
         let selected = select_value(
-            r#"{"result":{"answer":42}}"#,
+            &exact::decode(r#"{"result":{"answer":42}}"#).unwrap(),
             path,
             &ItemContext::Absent,
             &[metadata],

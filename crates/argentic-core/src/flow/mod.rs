@@ -1263,6 +1263,23 @@ impl Engine<'_> {
             if s.r#type == "join" {
                 return Err(invalid("Join requires a group"));
             }
+            if s.r#type == "call" && self.plan.versions.contract == crate::AGSDL_070 {
+                // Both MCP preparation and independent argument verification
+                // read the immutable Start input. Keep the sender's original
+                // output as evidence of what the person actually approved.
+                let activation = &mut self.state.activations[i];
+                if activation
+                    .producer
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.kind.as_str(), "approval" | "join"))
+                {
+                    let mut output = crate::exact::decode(&activation.input_json)
+                        .map_err(|_| invalid("Invalid captured call input"))?;
+                    if crate::messages::project_approval_resources(&mut output) {
+                        activation.input_json = crate::exact::encode(&output);
+                    }
+                }
+            }
         }
         let id = self.id("effect");
         self.state.activations[i].start_effect_id = Some(id.clone());
