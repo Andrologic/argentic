@@ -45,6 +45,7 @@ impl HostExecutor030 for CallExecutor030 {
         app: HostState,
         inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
+        capacity: flow::DispatchCapacity030,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<Option<StartedCall030>>> {
         let transport = self.transport.clone();
@@ -77,10 +78,16 @@ impl HostExecutor030 for CallExecutor030 {
             drop(authority);
             #[cfg(test)]
             host.flow030().operator_test_yield("call.claim").await;
-            let claim =
-                flow::claim_expected(host.flow030(), &host, &pool, &effect.identity, &effect.id)
-                    .await?
-                    .ok_or_else(|| failure("STALE_REFERENCE", "call", "Call Start changed"))?;
+            let claim = flow::claim_expected_with_start_capacity(
+                host.flow030(),
+                &host,
+                &pool,
+                &effect.identity,
+                &effect.id,
+                &capacity,
+            )
+            .await?
+            .ok_or_else(|| failure("STALE_REFERENCE", "call", "Call Start changed"))?;
             if claim.effect() != &effect {
                 return Err(failure("CORRELATION", "call", "Claimed Call Start differs"));
             }

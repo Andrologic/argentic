@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 #[path = "../../executors/codex/continuity_tests/mod.rs"]
 mod codex_continuity;
 
+mod agent_limits;
 mod parallel;
 
 mod composition;

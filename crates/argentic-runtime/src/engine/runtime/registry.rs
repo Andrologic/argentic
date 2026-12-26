@@ -65,6 +65,12 @@ impl RuntimeRegistry030 {
         Ok(())
     }
 
+    pub(crate) fn available_run_slots(&self) -> Option<u32> {
+        self.capacity
+            .get()
+            .map(|limit| limit.available_permits() as u32)
+    }
+
     pub(crate) fn check_active_capacity(&self) -> Result<()> {
         if self
             .capacity
@@ -403,6 +409,9 @@ fn launch_supervisor(
     supports_operator_hold: bool,
 ) {
     handle.supports_operator_hold = supports_operator_hold;
+    // The configuration must be sealed when Start returns, even if the
+    // supervisor task has not had its first poll yet.
+    config.agent_admission.freeze();
     let receiver = handle.wake.subscribe();
     let (task_app, system, task_cancel) =
         (app, owner.system_start_id.clone(), handle.cancel.clone());

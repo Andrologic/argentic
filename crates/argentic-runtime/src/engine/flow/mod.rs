@@ -1119,9 +1119,9 @@ pub(crate) use commit::{
 use commit::{reconcile_events_tx, resolve_native_event_commit_tx};
 
 #[cfg(test)]
-pub(crate) use outbox::claim_next;
+pub(crate) use outbox::{claim_expected, claim_next};
 pub(crate) use outbox::{
-    claim_expected, claim_expected_stop_work, claim_expected_with_start_capacity, dispatch_eligible,
+    claim_expected_stop_work, claim_expected_with_start_capacity, DispatchCapacity030,
 };
 pub(crate) use ownership::{check_owner, Authority, VerifiedCapture};
 

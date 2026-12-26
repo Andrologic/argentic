@@ -292,6 +292,7 @@ async fn start_scripted_work030(
         tasks,
         owner,
         effect,
+        &Default::default(),
         |_| Ok(executor.clone()),
         emitter,
         cancelled.child_token(),
@@ -351,6 +352,7 @@ async fn quiesce_scenario030(
     };
     crate::engine::runtime::drain_effects030(host, pool, tasks, owner, &mut driver, cancelled)
         .await?
+        .map(|batch| batch.view)
         .ok_or_else(|| failure("UNCERTAIN", "runtime", "A flow event commit is unresolved"))
 }
 

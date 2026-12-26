@@ -21,7 +21,7 @@ use crate::persistence::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, Row, SqlitePool};
-use std::future::Future;
+use std::{collections::BTreeSet, future::Future, sync::Arc};
 use tokio::sync::OwnedMutexGuard;
 
 /// Not Clone/Deserialize. Dropping it after COMMIT leaves the claim uncertain;
@@ -535,38 +535,58 @@ pub(crate) async fn claim_next<'a>(
     pool: &SqlitePool,
     id: &FlowIdentity030,
 ) -> Result<Option<DispatchLease030<'a>>> {
-    claim_selected(runtime, host, pool, id, None, None, true).await
+    claim_selected(
+        runtime,
+        host,
+        pool,
+        id,
+        None,
+        None,
+        &DispatchCapacity030::default(),
+    )
+    .await
 }
 
-/// A supervisor at capacity skips new Starts while processing existing work.
-/// Use the same filter during selection and during the claim's SQL recheck.
-pub(crate) fn dispatch_eligible(
-    view: &DispatchView030,
-    effect: &FlowEffect030,
-    starts_allowed: bool,
-) -> bool {
-    if !starts_allowed {
-        match &effect.kind {
-            FlowEffectKind030::Start { .. } => return false,
-            // A logical work can receive a steer before the native recipient
-            // starts. Retain the delivery until that Start is admitted.
-            FlowEffectKind030::Steer { work, .. }
-                if view.effects.iter().any(|row| {
-                    row["status"] == "pending"
-                        && row["effect"]["id"].as_str() == Some(work.start_effect_id.as_str())
-                }) =>
-            {
-                return false;
-            }
-            _ => (),
+/// Frozen for one dispatch decision and its transactional recheck. Deferred
+/// IDs come from that exact outbox inspection. No later grant or unrelated
+/// supervisor can change which earlier Starts this decision may bypass.
+#[derive(Clone, Default)]
+pub(crate) struct DispatchCapacity030 {
+    block_starts: bool,
+    deferred_agents: Arc<BTreeSet<String>>,
+}
+
+impl DispatchCapacity030 {
+    pub(crate) fn new(starts_allowed: bool, deferred: BTreeSet<String>) -> Self {
+        Self {
+            block_starts: !starts_allowed,
+            deferred_agents: Arc::new(deferred),
         }
     }
-    flow_store030::eligible(&view.state, effect)
+
+    pub(crate) fn permits(&self, view: &DispatchView030, effect: &FlowEffect030) -> bool {
+        match &effect.kind {
+            FlowEffectKind030::Start { .. } => {
+                !self.block_starts && !self.deferred_agents.contains(&effect.id)
+            }
+            // Preserve a steer for its exact recipient until that Start is admitted.
+            FlowEffectKind030::Steer { work, .. }
+                if self.block_starts || self.deferred_agents.contains(&work.start_effect_id) =>
+            {
+                !view.effects.iter().any(|row| {
+                    row["status"] == "pending"
+                        && row["effect"]["id"].as_str() == Some(work.start_effect_id.as_str())
+                })
+            }
+            _ => true,
+        }
+    }
 }
 
 /// A prepared policy cannot choose a different effect when the queue changes.
 /// Inspect the first eligible effect in the claim's own SQL snapshot before
 /// any mutation. Route preparation always uses its dedicated atomic path.
+#[cfg(test)]
 pub(crate) async fn claim_expected<'a>(
     runtime: &'a FlowHost030,
     host: &HostState,
@@ -574,7 +594,15 @@ pub(crate) async fn claim_expected<'a>(
     id: &FlowIdentity030,
     expected_effect_id: &str,
 ) -> Result<Option<DispatchLease030<'a>>> {
-    claim_expected_with_start_capacity(runtime, host, pool, id, expected_effect_id, true).await
+    claim_expected_with_start_capacity(
+        runtime,
+        host,
+        pool,
+        id,
+        expected_effect_id,
+        &DispatchCapacity030::default(),
+    )
+    .await
 }
 
 pub(crate) async fn claim_expected_with_start_capacity<'a>(
@@ -583,7 +611,7 @@ pub(crate) async fn claim_expected_with_start_capacity<'a>(
     pool: &SqlitePool,
     id: &FlowIdentity030,
     expected_effect_id: &str,
-    starts_allowed: bool,
+    capacity: &DispatchCapacity030,
 ) -> Result<Option<DispatchLease030<'a>>> {
     if expected_effect_id.is_empty() {
         return Err(refused());
@@ -595,7 +623,7 @@ pub(crate) async fn claim_expected_with_start_capacity<'a>(
         id,
         Some(expected_effect_id),
         None,
-        starts_allowed,
+        capacity,
     )
     .await
 }
@@ -608,7 +636,7 @@ pub(crate) async fn claim_expected_stop_work<'a>(
     pool: &SqlitePool,
     effect: &FlowEffect030,
     attempt: &FlowWorkAttempt030,
-    starts_allowed: bool,
+    capacity: &DispatchCapacity030,
 ) -> Result<Option<DispatchLease030<'a>>> {
     if effect.id.is_empty() {
         return Err(refused());
@@ -620,7 +648,7 @@ pub(crate) async fn claim_expected_stop_work<'a>(
         &effect.identity,
         Some(&effect.id),
         Some((effect, attempt)),
-        starts_allowed,
+        capacity,
     )
     .await
 }
@@ -632,7 +660,7 @@ async fn claim_selected<'a>(
     id: &FlowIdentity030,
     expected_effect_id: Option<&str>,
     expected_stop: Option<(&FlowEffect030, &FlowWorkAttempt030)>,
-    starts_allowed: bool,
+    capacity: &DispatchCapacity030,
 ) -> Result<Option<DispatchLease030<'a>>> {
     #[cfg(test)]
     runtime
@@ -677,7 +705,10 @@ async fn claim_selected<'a>(
                 continue;
             }
             let effect: FlowEffect030 = serde_json::from_str(row.try_get("effect_json")?)?;
-            if effect.id == *effect_id && dispatch_eligible(&view, &effect, starts_allowed) {
+            if effect.id == *effect_id
+                && capacity.permits(&view, &effect)
+                && flow_store030::eligible(&view.state, &effect)
+            {
                 first = Some(effect);
                 break;
             }

@@ -27,6 +27,7 @@ impl HostExecutor030 for HumanExecutor030 {
         app: HostState,
         inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
+        capacity: flow::DispatchCapacity030,
         _cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<Option<crate::engine::calls::executor::StartedCall030>>> {
         let (pool, tasks) = (self.pool.clone(), self.tasks.clone());
@@ -34,12 +35,16 @@ impl HostExecutor030 for HumanExecutor030 {
             let host = app.clone();
             #[cfg(test)]
             host.flow030().operator_test_yield("approval.claim").await;
-            let claim =
-                flow::claim_expected(host.flow030(), &host, &pool, &effect.identity, &effect.id)
-                    .await?
-                    .ok_or_else(|| {
-                        failure("STALE_REFERENCE", "approval", "Approval start changed")
-                    })?;
+            let claim = flow::claim_expected_with_start_capacity(
+                host.flow030(),
+                &host,
+                &pool,
+                &effect.identity,
+                &effect.id,
+                &capacity,
+            )
+            .await?
+            .ok_or_else(|| failure("STALE_REFERENCE", "approval", "Approval start changed"))?;
             let request_id = claim.request_id();
             claim.handoff_host(&tasks, std::future::pending()).await?;
             let admission = async {

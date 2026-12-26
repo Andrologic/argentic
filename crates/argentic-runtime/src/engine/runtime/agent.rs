@@ -100,7 +100,7 @@ pub(crate) type SteerDeliveryPort030 = Arc<
     dyn Fn(
             FlowEffect030,
             Option<(FlowWorkAttempt030, crate::engine::steer::SteerSender030)>,
-            bool,
+            flow::DispatchCapacity030,
         ) -> BoxFuture<'static, Result<bool>>
         + Send
         + Sync,
@@ -236,7 +236,7 @@ pub(crate) fn native_steer_port030(
     app: Option<HostState>,
     pool: SqlitePool,
 ) -> SteerDeliveryPort030 {
-    Arc::new(move |effect, recipient, starts_allowed| {
+    Arc::new(move |effect, recipient, capacity| {
         let (app, pool) = (app.clone(), pool.clone());
         let task = tokio::spawn(async move {
             let app = app.ok_or_else(|| {
@@ -249,7 +249,7 @@ pub(crate) fn native_steer_port030(
                 &pool,
                 &effect.identity,
                 &effect.id,
-                starts_allowed,
+                &capacity,
             )
             .await?
             else {
@@ -300,6 +300,7 @@ pub(crate) async fn start_agent_work030(
     tasks: &StreamTasks,
     owner: &EngineOwner,
     effect: &FlowEffect030,
+    capacity: &flow::DispatchCapacity030,
     executor_for: impl FnOnce(&PreparedEffectiveAgentWork030) -> Result<Arc<dyn AgentExecutor030>>,
     emitter: EventEmitter030,
     cancel: CancellationToken,
@@ -311,9 +312,16 @@ pub(crate) async fn start_agent_work030(
     let effective = prepared.policy().clone();
     let policy = executor.prepare(prepared)?;
     let plan_lock = policy.plan_lock();
-    let claim = flow::claim_expected(host.flow030(), host, pool, &effect.identity, &effect.id)
-        .await?
-        .ok_or_else(|| failure("STALE_REFERENCE", "work", "Expected agent start changed"))?;
+    let claim = flow::claim_expected_with_start_capacity(
+        host.flow030(),
+        host,
+        pool,
+        &effect.identity,
+        &effect.id,
+        capacity,
+    )
+    .await?
+    .ok_or_else(|| failure("STALE_REFERENCE", "work", "Expected agent start changed"))?;
     if claim.effect() != effect {
         return Err(failure(
             "CORRELATION",
@@ -374,7 +382,7 @@ pub(crate) async fn start_agent_work030(
                         let stopping = events.emit(serde_json::json!({"kind":"stop","reason":"TIMEOUT"}), &CancellationToken::new()).await;
                         work_cancel.cancel();
                         let result = running.await;
-                        if matches!(&result, Err(error) if error.code == super::ARGENTIC_STOP_CLEANUP_UNCERTAIN) {
+                        if matches!(&result, Err(error) if matches!(error.code.as_str(), super::ARGENTIC_STOP_CLEANUP_UNCERTAIN | "MCP_TERMINATION_UNCERTAIN")) {
                             result
                         } else {
                             stopping.and(result)
