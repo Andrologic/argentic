@@ -32,6 +32,9 @@
 
 /// JSON-lines command and response records for the standalone executable.
 pub mod stdio;
+/// Read-only usage and timing reports for a captured run.
+pub mod usage;
+pub use usage::UsageReport;
 
 use crate::{
     agsdl_host_argentic030::session::{prepare_resume, SessionResume},
@@ -2227,6 +2230,7 @@ mod tests {
     mod changes;
     mod observation_benchmark;
     mod recovery_cleanup;
+    mod usage_integration;
 
     const WAIT: &str = r#"{"contract":"agsdl-0.3.0","id":"standalone","agents":{},"flow":{"entry":"wait","steps":{"wait":{"type":"approval","title":"Continue?","timeoutMs":86400000,"next":{"yes":[],"no":[]}}}}}"#;
     #[tokio::test]

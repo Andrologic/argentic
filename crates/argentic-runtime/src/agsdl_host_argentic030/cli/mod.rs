@@ -308,7 +308,9 @@ struct Executor {
     adapter: CliAdapter030,
     approvals: Arc<dyn CommandApprovals030>,
     // Scoped to one supervisor. The reducer serializes works of a single instance.
-    sessions: Arc<Mutex<BTreeMap<String, protocol::Session>>>,
+    // A vacant key is new. An occupied key with None has an in-flight
+    // process or a session that could no longer be verified.
+    sessions: Arc<Mutex<BTreeMap<String, Option<protocol::Session>>>>,
 }
 
 struct ToolPolicy {

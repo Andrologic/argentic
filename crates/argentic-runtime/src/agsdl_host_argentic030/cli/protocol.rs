@@ -13,7 +13,9 @@ use tokio::process::Command;
 pub(super) struct Session {
     pub home: Arc<tempfile::TempDir>,
     pub id: Option<String>,
+    claude_cost: Option<u64>,
     pub credential_digest: Option<[u8; 32]>,
+    pub reusable: bool,
 }
 
 impl Session {
@@ -24,7 +26,9 @@ impl Session {
         Ok(Self {
             home: Arc::new(home),
             id: None,
+            claude_cost: Some(0),
             credential_digest,
+            reusable: true,
         })
     }
 }
@@ -220,8 +224,10 @@ impl Output {
         &mut self,
         input: &[u8],
         launch: &Launch<'_>,
-        previous: Option<&str>,
+        session: &mut Session,
+        usage: &mut crate::engine::usage::ReportedUsage,
     ) -> Result<()> {
+        let previous = session.id.as_deref();
         let frame = std::str::from_utf8(input)
             .ok()
             .and_then(|line| argentic_core::durable_json::value(line).ok())
@@ -260,8 +266,18 @@ impl Output {
                         self.initialized = true;
                     }
                     "result" => {
-                        if !self.initialized
-                            || frame["subtype"] != "success"
+                        if !self.initialized {
+                            return Err(malformed());
+                        }
+                        // Failed terminal results (including a turn ceiling)
+                        // can report work already spent. No text is accepted.
+                        if frame["subtype"]
+                            .as_str()
+                            .is_some_and(|s| s == "success" || s.starts_with("error_"))
+                        {
+                            usage.claude(&frame, &mut session.claude_cost);
+                        }
+                        if frame["subtype"] != "success"
                             || frame["is_error"] != false
                             || frame["terminal_reason"] != "completed"
                             || !matches!(
@@ -281,6 +297,22 @@ impl Output {
             }
             CliHarness030::OpenCode => {
                 self.correlate(&frame["sessionID"], previous)?;
+                // OpenCode emits retry at the frame root. It suppresses
+                // the duplicate step_start on a retry of the same message.
+                // Discard any visible prefix from the abandoned attempt.
+                if kind == "retry" {
+                    let step = frame["messageID"].as_str().ok_or_else(malformed)?;
+                    if self.active_step.as_deref() != Some(step)
+                        || !frame["attempt"].as_u64().is_some_and(|n| n > 0)
+                        || frame["nextRetryAt"].as_u64().is_none()
+                        || frame.get("part").is_some()
+                    {
+                        return Err(malformed());
+                    }
+                    self.text.clear();
+                    usage.missed_attempt();
+                    return Ok(());
+                }
                 let part = &frame["part"];
                 if part["sessionID"] != frame["sessionID"] {
                     return Err(malformed());
@@ -305,6 +337,7 @@ impl Output {
                     "reasoning" => {}
                     "step_finish" => {
                         self.active_step = None;
+                        usage.opencode(part);
                         match part["reason"].as_str() {
                             Some("stop") => self.finished = true,
                             Some("tool-calls") => {}

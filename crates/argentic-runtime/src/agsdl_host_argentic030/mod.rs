@@ -859,29 +859,7 @@ impl Executor {
         } else {
             None
         };
-        // The current admission has already built its own policy and tools.
-        // A checkpoint contributes only conversation to the matching instance.
-        let history = if continuous {
-            let restored = if let Some(resume) = session::SessionResume::from_capture(&private)? {
-                resume
-                    .take_history(
-                        &work_store,
-                        &work.attempt,
-                        &work.capture.source,
-                        &self.resume_consumed,
-                        &provider_credential,
-                    )
-                    .await?
-            } else {
-                None
-            };
-            match restored {
-                Some(messages) => messages,
-                None => session::IdleHistory::take(&self.sessions, &instance, provider_digest)?,
-            }
-        } else {
-            Vec::new()
-        };
+        let source = work.capture.source.clone();
         let work_cancel = cancel.child_token();
         let reapers = work.operator.argentic_reapers();
         #[cfg(test)]
@@ -1028,6 +1006,29 @@ impl Executor {
         let repository_context =
             prompt::repository_context(project.clone(), workspace_overview).map(Message::User);
         let initial_context = 1 + usize::from(repository_context.is_some());
+        // The current admission has already built its own policy and tools.
+        // A checkpoint contributes only conversation to the matching instance.
+        let history = if continuous {
+            let restored = if let Some(resume) = session::SessionResume::from_capture(&private)? {
+                resume
+                    .take_history(
+                        &work_store,
+                        port.attempt(),
+                        &source,
+                        &self.resume_consumed,
+                        &provider_credential,
+                    )
+                    .await?
+            } else {
+                None
+            };
+            match restored {
+                Some(messages) => messages,
+                None => session::IdleHistory::take(&self.sessions, &instance, provider_digest)?,
+            }
+        } else {
+            Vec::new()
+        };
         let mut messages = Vec::with_capacity(history.len() + initial_context + mission_messages);
         messages.push(Message::System(system));
         messages.extend(repository_context);

@@ -17,3 +17,4 @@
 {"after":{"scope":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"},"sequence":"42","stamp":"345da19aa3f7a16dbefeec1fb305c957"},"op":"subscribe","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"},"waitMs":1500}
 {"op":"capabilities"}
 {"activationId":"activation","op":"session","systemStartId":"sys"}
+{"op":"usage","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}}

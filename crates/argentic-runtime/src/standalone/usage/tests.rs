@@ -19,8 +19,11 @@ fn work() -> Value {
 
 fn external() -> Value {
     let mut usage = crate::engine::usage::ReportedUsage::default();
-    usage.claude(&json!({"usage":{"input_tokens":5,"output_tokens":7,
-        "cache_read_input_tokens":3,"cache_creation_input_tokens":4},"total_cost_usd":0}));
+    usage.claude(
+        &json!({"usage":{"input_tokens":5,"output_tokens":7,
+        "cache_read_input_tokens":3,"cache_creation_input_tokens":4},"total_cost_usd":0}),
+        &mut Some(0),
+    );
     usage.entry(std::time::Duration::from_millis(75), false)
 }
 

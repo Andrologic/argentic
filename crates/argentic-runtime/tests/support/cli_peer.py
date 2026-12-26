@@ -86,6 +86,11 @@ else:
     assert [rule["action"] for rule in agent["permissions"][1:]] == ["argentic_" + n for n in names]
     emit(type="step_start", sessionID=session, part=dict(sessionID=session, messageID="m1"))
 
+if "Transient retry" in data or "Foreign retry" in data:
+    emit(type="text", sessionID=session,
+         part=dict(sessionID=session, messageID="m1", text="Abandoned prefix"))
+    emit(type="retry", sessionID=session, messageID="m2" if "Foreign retry" in data else "m1",
+         attempt=2, nextRetryAt=1770000000000, error={"message": "retry detail"})
 if "Wait here" in data:
     Path(__file__).with_suffix(".ready").write_text(json.dumps([os.getpid(), str(home), server["url"]]))
     time.sleep(120)
@@ -128,11 +133,16 @@ if "Wrong session" in data:
     session = "different"
 if claude:
     emit(type="assistant", session_id=session, message={"content": "not a final response"})
-    emit(type="result", subtype="success", is_error=False, session_id=session,
+    emit(type="result", subtype="error_max_turns" if "Turn limit" in data else "success",
+         is_error="Turn limit" in data, session_id=session,
+         usage=dict(input_tokens=10, output_tokens=4, cache_read_input_tokens=3,
+                    cache_creation_input_tokens=1), total_cost_usd=0.002 if resume in sys.argv else 0.001,
          stop_reason="end_turn", terminal_reason="completed", result=text)
 else:
     part = dict(sessionID=session, messageID="m1")
     emit(type="text", sessionID=session, part=dict(part, text=text))
-    emit(type="step_finish", sessionID=session, part=dict(part, reason="stop"))
-if "Late failure" in data:
+    emit(type="step_finish", sessionID=session, part=dict(
+        part, reason="length" if "Turn limit" in data else "stop", cost=0.002,
+        tokens=dict(input=10, output=2, reasoning=3, cache=dict(read=6, write=1))))
+if "Late failure" in data or "Turn limit" in data:
     sys.exit(7)

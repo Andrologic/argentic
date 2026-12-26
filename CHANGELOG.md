@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `usage` reports retained token counts, elapsed times and declared costs by
+  harness, agent and model. Each metric records its own coverage. Shared
+  CLI sessions refuse ambiguous resumes after failures. OpenCode can retry
+  a correlated step. [Usage](docs/usage.md) and [sessions](docs/harness-sessions.md)
 - Unix hosts support `--serve` and `--connect`. Client disconnects preserve
   owned work. `changes` and `subscribe` resume from the last applied cursor.
   Use `capabilities` and `session` for current and captured adapter profiles.

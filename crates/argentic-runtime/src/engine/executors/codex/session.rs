@@ -196,6 +196,7 @@ impl CodexExecutor030 {
             &cancel,
         )
         .await?;
+        let measurement = crate::engine::usage::Measurement::start(&work);
         let result = async {
             #[cfg(not(test))]
             let mut profile = profile::prepare(&self.config, &required(frozen, "harnessVersion")?)?;
@@ -265,7 +266,11 @@ impl CodexExecutor030 {
             .await
         }
         .await;
-        equipment.close().await.and(result)
+        let outcome = equipment.close().await.and(result);
+        measurement
+            .finish(self.usage.finish(&key), &cancel, outcome.is_err())
+            .await;
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]

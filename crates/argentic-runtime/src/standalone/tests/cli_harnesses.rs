@@ -431,6 +431,36 @@ async fn mixed_cli_and_codex_workflow_routes_instances_tools_and_verified_result
     close(&host).await;
     // Accepted CLI turns remain readable without registering the profiles again.
     let host = f.open().await.unwrap();
+    let usage = host
+        .usage(&api::RuntimeProjectionQuery030 {
+            system_start_id: run.receipt.identity.system_start_id.clone(),
+            source: run.capture.source.clone(),
+            snapshot_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(usage.totals.activations, "5");
+    // The routing stub admits Codex but supplies no counters.
+    assert_eq!(usage.by_harness["codex"].missing, "1");
+    assert_eq!(
+        usage.by_harness["claude-code"]
+            .metrics
+            .input_tokens
+            .value
+            .as_deref(),
+        Some("42")
+    );
+    let writer = &usage.by_harness["opencode"].metrics;
+    assert_eq!(writer.input_tokens.value.as_deref(), Some("17"));
+    assert_eq!(writer.output_tokens.value.as_deref(), Some("5"));
+    assert_eq!(
+        usage.totals.metrics.cost_nano_usd.value.as_deref(),
+        Some("5000000")
+    );
+    assert_eq!(
+        usage.totals.metrics.cost_nano_usd.coverage,
+        usage::UsageCoverage::Partial
+    );
     for activation in state["activations"].as_array().unwrap() {
         let session = host
             .session(
@@ -495,9 +525,117 @@ async fn mixed_cli_and_codex_workflow_routes_instances_tools_and_verified_result
 }
 
 #[tokio::test]
+async fn cli_error_routes_do_not_silently_replace_a_shared_conversation() {
+    for (kind, failure, next, prompt, expected) in [
+        (
+            OpenCode,
+            "Continue instance Late failure",
+            "shared",
+            "Resume after error",
+            "failed",
+        ),
+        (
+            ClaudeCode,
+            "Continue instance Late failure",
+            "shared",
+            "Resume after error",
+            "failed",
+        ),
+        (
+            OpenCode,
+            "Continue instance Late failure",
+            "new",
+            "Deliberately fresh",
+            "succeeded",
+        ),
+        // The rejected input never reaches a child. The previous session
+        // must still be there, with the original private home and handle.
+        (
+            ClaudeCode,
+            "argentic-runtime",
+            "shared",
+            "Continue instance",
+            "succeeded",
+        ),
+    ] {
+        let mut doc = workflow(kind);
+        doc["contract"] = json!("agsdl-0.7.0");
+        let steps = &mut doc["flow"]["steps"];
+        steps["read"]["instance"] = json!("shared");
+        steps["read"]["prompt"] = json!("Remember blue");
+        steps["read"]["next"] = json!("fail");
+        steps["fail"] = json!({"type":"agent","agent":"worker","instance":"shared",
+            "prompt":failure,"onError":"recover","next":[]});
+        steps["recover"] = json!({"type":"agent","agent":"worker","instance":next,
+            "prompt":prompt,"next":[]});
+        let f = Fixture::new(&doc.to_string());
+        let host = f
+            .open()
+            .await
+            .unwrap()
+            .with_cli(kind, peer(&f, kind))
+            .unwrap();
+        let run = start_cli(&host, &[kind]).await;
+        let state = finish(&host, &run).await;
+        assert_eq!(state["activations"].as_array().unwrap().len(), 3, "{state}");
+        assert_eq!(
+            state["verdict"], expected,
+            "{kind:?} {failure} {next} {state}"
+        );
+        let answer = host
+            .read_response(
+                &run.receipt.identity.system_start_id,
+                state["activations"][2]["id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.is_some(), expected == "succeeded");
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
+async fn opencode_retry_preserves_session_and_discards_abandoned_output() {
+    let mut doc = workflow(OpenCode);
+    doc["flow"]["steps"]["read"]["prompt"] = json!("Transient retry");
+    let f = Fixture::new(&doc.to_string());
+    let host = f
+        .open()
+        .await
+        .unwrap()
+        .with_cli(OpenCode, peer(&f, OpenCode))
+        .unwrap();
+    let run = start_cli(&host, &[OpenCode]).await;
+    let state = finish(&host, &run).await;
+    assert_eq!(completed(&state)["text"], "Ready.");
+    assert!(!state.to_string().contains("retry detail"));
+    let usage = host
+        .usage(&api::RuntimeProjectionQuery030 {
+            system_start_id: run.receipt.identity.system_start_id.clone(),
+            source: run.capture.source.clone(),
+            snapshot_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(usage.totals.partial, "1");
+    assert_eq!(
+        usage.totals.metrics.input_tokens.value.as_deref(),
+        Some("17")
+    );
+    assert_eq!(
+        usage.totals.metrics.cost_nano_usd.coverage,
+        usage::UsageCoverage::Partial
+    );
+    close(&host).await;
+}
+
+#[tokio::test]
 async fn submitted_cli_results_need_correlated_success_and_screened_output() {
     for (kind, task) in [
         (OpenCode, "Wrong session"),
+        (OpenCode, "Foreign retry"),
+        (ClaudeCode, "Turn limit"),
+        (OpenCode, "Turn limit"),
         (ClaudeCode, "Late failure"),
         (OpenCode, "Echo credential"),
     ] {
@@ -514,6 +652,23 @@ async fn submitted_cli_results_need_correlated_success_and_screened_output() {
         let state = finish(&host, &run).await;
         assert_eq!(state["verdict"], "failed", "{state}");
         assert!(!state.to_string().contains("argentic-runtime"));
+        if matches!(task, "Turn limit" | "Late failure") {
+            let report = host
+                .usage(&api::RuntimeProjectionQuery030 {
+                    system_start_id: run.receipt.identity.system_start_id.clone(),
+                    source: run.capture.source.clone(),
+                    snapshot_id: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(report.totals.partial, "1");
+            let tokens = report.totals.metrics.input_tokens;
+            assert_eq!(
+                tokens.value.as_deref(),
+                Some(if kind == ClaudeCode { "14" } else { "17" })
+            );
+            assert_eq!(tokens.coverage, usage::UsageCoverage::Partial);
+        }
         let response = host
             .read_argentic_response(
                 &run.receipt.identity.system_start_id,
@@ -661,6 +816,27 @@ async fn a_missing_submission_is_corrected_in_the_same_cli_session() {
     let run = start_cli(&host, &[OpenCode]).await;
     let state = finish(&host, &run).await;
     assert_eq!(completed(&state)["text"], "Incomplete.\nReady.");
+    let usage = host
+        .usage(&api::RuntimeProjectionQuery030 {
+            system_start_id: run.receipt.identity.system_start_id.clone(),
+            source: run.capture.source.clone(),
+            snapshot_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(usage.totals.activations, "1");
+    assert_eq!(
+        usage.totals.metrics.input_tokens.value.as_deref(),
+        Some("34")
+    );
+    assert_eq!(
+        usage.totals.metrics.cost_nano_usd.value.as_deref(),
+        Some("4000000")
+    );
+    assert_eq!(
+        usage.totals.metrics.cost_nano_usd.coverage,
+        usage::UsageCoverage::Complete
+    );
     let reply = host
         .read_argentic_response(
             &run.receipt.identity.system_start_id,

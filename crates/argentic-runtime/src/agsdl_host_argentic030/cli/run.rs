@@ -9,13 +9,73 @@ use super::{
     required, stopped, AgentWork030, Executor, Result, WorkEventSink030,
 };
 use crate::{
-    persistence::flow030::FlowPlan030, process::ContainedBackgroundProcess, tasks::OwnedProcess,
+    engine::usage::{Measurement, ReportedUsage},
+    persistence::flow030::FlowPlan030,
+    process::ContainedBackgroundProcess,
+    tasks::OwnedProcess,
 };
 use argentic_harness::{providers::contains_credential, tools::SUBMIT_RESULT};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
+
+/// Return an untouched session on all early exits, including cancellation.
+/// Once a child has launched, retain only the unavailable marker unless
+/// the same session and the work result are both confirmed.
+struct SessionLease<'a> {
+    executor: &'a Executor,
+    instance: Option<String>,
+    session: Option<Session>,
+}
+
+impl Drop for SessionLease<'_> {
+    fn drop(&mut self) {
+        if let (Some(key), Some(session)) = (self.instance.take(), self.session.take()) {
+            if session.reusable {
+                self.executor
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .insert(key, Some(session));
+            }
+        }
+    }
+}
+
+impl Executor {
+    fn lease_session(
+        &self,
+        instance: Option<String>,
+        digest: Option<[u8; 32]>,
+    ) -> Result<SessionLease<'_>> {
+        let session = if let Some(key) = &instance {
+            let mut sessions = self.sessions.lock().unwrap();
+            match sessions.get_mut(key) {
+                Some(slot) => {
+                    if slot.as_ref().is_some_and(|s| s.credential_digest != digest) {
+                        return Err(config::changed());
+                    }
+                    slot.take().ok_or_else(|| cli_error(
+                        "Cannot verify the previous CLI turn for this instance. Use a new instance.",
+                    ))?
+                }
+                None => {
+                    let new = Session::new(digest)?;
+                    sessions.insert(key.clone(), None);
+                    new
+                }
+            }
+        } else {
+            Session::new(digest)?
+        };
+        Ok(SessionLease {
+            executor: self,
+            instance,
+            session: Some(session),
+        })
+    }
+}
 
 fn prompt(input: &WorkInput) -> String {
     let contract = &input.contract;
@@ -104,6 +164,7 @@ impl Turn<'_> {
         session: &mut Session,
         input: &str,
         cancel: &CancellationToken,
+        usage: &mut ReportedUsage,
     ) -> Result<(String, Option<String>)> {
         self.tools.check_ceiling().await?;
         let parent = format!(
@@ -123,6 +184,7 @@ impl Turn<'_> {
             .map_err(|_| stopped())?;
         let process = ContainedBackgroundProcess::spawn(command)
             .map_err(|_| cli_error("Cannot launch the configured CLI"))?;
+        session.reusable = false;
         // A cancelled executor can drop its session before the tree is reaped.
         // Keep the private home alive until the last process can no longer write.
         let owned = owner
@@ -130,9 +192,8 @@ impl Turn<'_> {
             .map_err(|_| stopped())?;
         let mut proposal = None;
         let output = {
-            let previous = session.id.as_deref();
             let launch = &self.launch;
-            let communication = communicate(owned, input, launch, previous);
+            let communication = communicate(owned, input, launch, session, usage);
             tokio::pin!(communication);
             loop {
                 tokio::select! {
@@ -159,7 +220,8 @@ async fn communicate(
     mut owned: OwnedProcess,
     input: &str,
     launch: &Launch<'_>,
-    previous: Option<&str>,
+    session: &mut Session,
+    usage: &mut ReportedUsage,
 ) -> Result<Output> {
     let mut stdin = owned.stdin.take().ok_or_else(|| missing("stdin"))?;
     let stdout = owned.stdout.take().ok_or_else(|| missing("stdout"))?;
@@ -192,7 +254,7 @@ async fn communicate(
                 .checked_sub(count)
                 .ok_or_else(|| cli_error("CLI output limit exceeded"))?;
             if !line.iter().all(u8::is_ascii_whitespace) {
-                output.frame(&line, launch, previous)?;
+                output.frame(&line, launch, session, usage)?;
             }
         }
         Ok(output)
@@ -202,12 +264,14 @@ async fn communicate(
             .wait()
             .await
             .map_err(|_| cli_error("CLI process end unconfirmed"))?;
-        if !status.success() {
-            return Err(cli_error("CLI process failed"));
-        }
-        Ok(())
+        Ok(status)
     };
-    let (_, output, _) = tokio::try_join!(send, receive, join)?;
+    // A nonzero exit can still have a correlated terminal measurement in
+    // the output pipe. Read it before rejecting the outcome.
+    let (_, output, status) = tokio::try_join!(send, receive, join)?;
+    if !status.success() {
+        return Err(cli_error("CLI process failed"));
+    }
     Ok(output)
 }
 
@@ -241,20 +305,14 @@ impl Executor {
         let workspace = input.root.0.clone();
         let continuous = input.continuous;
         let instance = input.instance.clone();
-        let previous = if continuous {
-            self.sessions.lock().unwrap().remove(&instance)
-        } else {
-            None
-        };
-        let mut session = match previous {
-            Some(session) if session.credential_digest == digest => session,
-            Some(_) => return Err(config::changed()),
-            None => Session::new(digest)?,
-        };
+        let mut lease = self.lease_session(continuous.then_some(instance), digest)?;
+        let session = lease.session.as_mut().expect("a new lease owns a session");
         let cancel = cancel.child_token();
         let tools = self
             .equip(&work, &plan, &document, input, credential, &cancel)
             .await?;
+        let measurement = Measurement::start(&work);
+        let mut usage = ReportedUsage::default();
         let outcome = async {
             let mut sequence = 0u32;
             loop {
@@ -279,7 +337,7 @@ impl Executor {
                     tools: &tools,
                     launch,
                 };
-                let (text, proposal) = turn.drive(&mut session, &message, &cancel).await?;
+                let (text, proposal) = turn.drive(session, &message, &cancel, &mut usage).await?;
                 tools.check_ceiling().await?;
                 match propose(&events, sequence, text, proposal, &cancel).await? {
                     Decision::Accepted => return Ok(true),
@@ -293,10 +351,16 @@ impl Executor {
             }
         }
         .await;
-        tools.close().await?;
-        if outcome? && continuous {
-            self.sessions.lock().unwrap().insert(instance, session);
-        }
+        let cleanup = tools.close().await;
+        measurement
+            .finish(
+                usage,
+                &cancel,
+                cleanup.is_err() || !matches!(outcome, Ok(true)),
+            )
+            .await;
+        cleanup?;
+        session.reusable = outcome?;
         Ok(())
     }
 }

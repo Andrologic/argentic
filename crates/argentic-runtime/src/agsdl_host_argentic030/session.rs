@@ -95,20 +95,23 @@ impl SessionResume {
         .fetch_optional(pool)
         .await?
         .ok_or_else(unavailable)?;
-        if serde_json::from_str::<Instance030>(&selector)? != self.selector
-            || consumed.swap(true, Ordering::Relaxed)
-        {
+        if serde_json::from_str::<Instance030>(&selector)? != self.selector {
             return Ok(None);
         }
-        load_checkpoint(
+        let history = load_checkpoint(
             pool,
             source,
             &self.checkpoint.system_start_id,
             &self.checkpoint.activation_id,
             Some(provider),
         )
-        .await
-        .map(Some)
+        .await?;
+        // A failed read cannot consume an import and let a later onError
+        // branch silently create an empty conversation for this instance.
+        if consumed.swap(true, Ordering::Relaxed) {
+            return Err(unavailable());
+        }
+        Ok(Some(history))
     }
 }
 

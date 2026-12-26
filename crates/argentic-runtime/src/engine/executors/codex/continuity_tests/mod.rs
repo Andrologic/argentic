@@ -738,7 +738,7 @@ async fn codex_shared_named_new_and_runs_use_the_reducer_instances() {
     let f = Fixture::with_document_in_run(document.clone(), "run-one").await;
     let trace_root = tempfile::tempdir().unwrap();
     let trace = trace_root.path().join("requests.jsonl");
-    let script = vec![
+    let mut script = vec![
         envelope(json!({"choice":"first"})),
         envelope(json!({})),
         envelope(json!({})),
@@ -749,6 +749,10 @@ async fn codex_shared_named_new_and_runs_use_the_reducer_instances() {
         envelope(json!({"choice":"last"})),
         envelope(json!({})),
     ];
+    script[0]["_usage"] =
+        json!({"inputTokens":9,"outputTokens":3,"cachedInputTokens":1,"reasoningOutputTokens":1});
+    script[7]["_usage"] =
+        json!({"inputTokens":22,"outputTokens":8,"cachedInputTokens":3,"reasoningOutputTokens":1});
     std::fs::write(
         trace.with_extension("jsonl.script"),
         serde_json::to_vec(&script).unwrap(),
@@ -763,6 +767,18 @@ async fn codex_shared_named_new_and_runs_use_the_reducer_instances() {
     let updates = requests(&trace, "thread/inject_items");
     let turns = requests(&trace, "turn/start");
     assert_eq!((starts.len(), resumes.len(), turns.len()), (6, 2, 8));
+    let input: Vec<i64> = sqlx::query_scalar(
+        "SELECT entry_json ->> '$.usage.inputTokens' FROM engine_argentic_usage
+         WHERE entry_json ->> '$.usage.inputTokens' IS NOT NULL ORDER BY rowid",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        input,
+        [9, 13],
+        "charge only new tokens in a resumed Codex thread"
+    );
     assert_eq!(updates.len(), 2);
     assert_eq!(updates[1]["threadId"], turns[0]["threadId"]);
     let current = updates[1]["items"][0]["content"][0]["text"]

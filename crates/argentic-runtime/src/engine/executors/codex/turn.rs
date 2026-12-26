@@ -123,7 +123,9 @@ impl CodexExecutor030 {
                     })??;
             let turn = required(&response["turn"], "id")?;
             *current_turn = Some(turn.clone());
+            self.usage.turn(key);
             let mut final_item = None;
+            let mut ambiguous_answer = false;
             let mut native_failure = None;
             let mut scope_declined = false;
             let mut deferred_native = std::collections::VecDeque::new();
@@ -399,6 +401,10 @@ impl CodexExecutor030 {
                 }
                 let method = event["method"].as_str().unwrap_or("");
                 let params = &event["params"];
+                if method == "thread/tokenUsage/updated" {
+                    self.usage.observe(key, &thread, &turn, params);
+                    continue;
+                }
                 if method == "error" {
                     if params["threadId"] != thread || params["turnId"] != turn {
                         return Err(missing("errorOwner"));
@@ -433,8 +439,21 @@ impl CodexExecutor030 {
                             return Err(missing("final"));
                         }
                     } else {
+                        // Phase is optional in the app-server protocol. A
+                        // partial or unclassified answer cannot prove silence.
+                        let phase = match item["phase"].as_str() {
+                            Some("commentary") => "commentary",
+                            Some("partial_answer") => {
+                                ambiguous_answer = true;
+                                "partial_answer"
+                            }
+                            _ => {
+                                ambiguous_answer = true;
+                                "unknown"
+                            }
+                        };
                         let body = json!({"kind":"visibleText","messageId":id,"textParts":[text],
-                            "turnId":turn,"phase":"commentary"});
+                            "turnId":turn,"phase":phase});
                         // Admission can already be held by a steer whose inbox
                         // has not been polled yet. Keep reading Codex until the
                         // turn ends; awaiting the controller here can deadlock
@@ -517,6 +536,9 @@ impl CodexExecutor030 {
                 .await?;
                 let decision: Value = argentic_core::durable_json::value(&receipt.receipt_json)?;
                 plan_presented = decision["decision"]["kind"] == "planAccepted";
+            }
+            if final_item.is_none() && ambiguous_answer {
+                return Err(missing("finalMessagePhase"));
             }
             for body in deferred_text {
                 between_turn_event030(

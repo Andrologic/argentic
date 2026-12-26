@@ -402,6 +402,9 @@ fn codex_answer(history: &[Entry], proposal: &Value) -> Option<(Option<String>, 
             }
             "final_answer" if !same_turn && !same_message => (),
             "commentary" if !same_message => (),
+            "partial_answer" | "unknown" if !same_message && (!same_turn || final_id.is_some()) => {
+                ()
+            }
             _ => return None,
         }
     }
@@ -460,6 +463,14 @@ mod tests {
         );
         let end = json!({"kind":"turnEnded","turnId":"t","finalMessageId":null});
         assert!(codex_answer(&[answer()], &end).is_none());
+        for phase in ["partial_answer", "unknown"] {
+            let partial = || visible("t", "p", phase);
+            assert!(codex_answer(&[partial()], &end).is_none());
+            assert_eq!(
+                codex_answer(&[partial(), answer()], &submit),
+                codex_answer(&[answer()], &submit)
+            );
+        }
         assert_eq!(
             codex_answer(&[visible("t", "p", "commentary")], &end),
             Some((None, ArgenticFinish::TurnEnded))

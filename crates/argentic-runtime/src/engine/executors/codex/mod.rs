@@ -22,6 +22,7 @@ mod context;
 mod session;
 mod steer;
 mod turn;
+mod usage;
 
 #[cfg(test)]
 pub(in crate::engine) mod protocol_tests;
@@ -46,6 +47,7 @@ type AdapterSink030 = Arc<
 pub(in crate::engine) struct CodexExecutor030 {
     config: HostContext,
     threads: Arc<Mutex<BTreeMap<(String, String), String>>>,
+    usage: usage::Ledger,
     approvals: Option<Arc<dyn CommandApprovals030>>,
     has_mcp_equipment: bool,
     #[cfg(test)]
@@ -56,6 +58,7 @@ impl CodexExecutor030 {
         Self {
             config: config.into(),
             threads: Default::default(),
+            usage: Default::default(),
             approvals: None,
             has_mcp_equipment: false,
             #[cfg(test)]

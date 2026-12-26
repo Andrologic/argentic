@@ -282,6 +282,10 @@ for line in sys.stdin:
     plan={'method':'turn/plan/updated','params':{'threadId':thread if native_plan!='foreign' else 'another-thread','turnId':'turn'+str(count),'plan':[{'step':'Inspect, then perform the requested work','status':'inProgress'}]}}
     if native_plan=='interrupt': interrupt_plan=plan
     else: print(json.dumps(plan),flush=True)
+   if '_usage' in envelope:
+    counters=envelope.pop('_usage')
+    for tid in ('another-thread', thread, thread):
+     print(json.dumps({'method':'thread/tokenUsage/updated','params':{'threadId':tid,'turnId':'turn'+str(count),'tokenUsage':{'total':counters}}}),flush=True)
    if '_approval' in envelope:
     native=envelope.pop('_approval')
     pending_envelope=envelope; pending_turn='turn'+str(count)
@@ -342,7 +346,10 @@ for line in sys.stdin:
   submission={'version':'macro-agsdl-agent-work/030','agentJson':'{}'} if mode=='internal_contract' and count==1 else {'results':{'summary':'Done'},'choice':choice}
   answer=('Rejected' if count==1 else ('Accepted' if mode=='answer' else '')) if mode in ('answer','silent') else 'hello'
   text='{}' if mode=='invalid_envelope' and count==1 else json.dumps({'text':answer,'submissionJson':json.dumps(submission)})
-  print(json.dumps({'method':'item/completed','params':{'threadId':'thread','turnId':'turn'+str(count),'item':{'id':'item'+str(count),'type':'agentMessage','phase':'final_answer','text':text}}}),flush=True)
+  item={'id':'item'+str(count),'type':'agentMessage','phase':'final_answer','text':text}
+  if mode=='missing-phase': del item['phase']
+  if mode=='partial-answer': item['phase']='partial_answer'
+  print(json.dumps({'method':'item/completed','params':{'threadId':'thread','turnId':'turn'+str(count),'item':item}}),flush=True)
   print(json.dumps({'method':'turn/completed','params':{'threadId':'thread','turn':{'id':'turn'+str(count),'status':'completed'}}}),flush=True)
 "#;
 
@@ -1005,6 +1012,16 @@ async fn fresh_install_ceiling_reaches_the_app_server_policy() {
 async fn fake_app_server_protocol_error_fails() {
     let (result, _) = fake_session("error", false).await;
     assert_eq!(result.unwrap_err().code, "CODEX_REQUEST_FAILED");
+}
+#[tokio::test]
+async fn unclassified_codex_answers_cannot_be_accepted_as_silence() {
+    for mode in ["missing-phase", "partial-answer"] {
+        let (result, events) = fake_session(mode, true).await;
+        assert_eq!(result.unwrap_err().pointer, "finalMessagePhase");
+        assert!(!events
+            .iter()
+            .any(|e| e["kind"] == "turnEnded" || e["kind"] == "submit"));
+    }
 }
 #[tokio::test]
 async fn resumed_work_requires_delivery_of_current_developer_instructions() {

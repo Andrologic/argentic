@@ -38,6 +38,13 @@ l’identifiant de livraison. Sur un harnais compatible, le moteur peut mettre l
 message en file si le tour est indisponible. `steeredInto` désigne la cible
 seulement après confirmation de réception.
 
+Si une erreur survient avant le lancement de Claude Code ou d’OpenCode,
+la conversation précédente reste disponible. Après un lancement sans
+confirmation du résultat et de la fin du processus, une branche `onError`
+qui redemande la même instance échoue pour éviter de perdre l’historique
+en silence. Utilisez `"instance":"new"` pour demander explicitement un
+nouveau départ.
+
 ## Examiner une activation
 
 Utilisez le `systemStartId` du reçu de démarrage et un `activationId` de la
@@ -70,6 +77,8 @@ tour accepté, y compris si un contrôle de fin l’a validé ultérieurement.
 L’historique visible du flux peut inclure des messages de progression et
 des propositions refusées. Pour Codex, la relecture fait correspondre le
 tour natif, la phase `final_answer` et l’identifiant du message retenu.
+Un message partiel ou sans phase suivi d’une fin de tour sans réponse
+finale ne permet pas de confirmer un succès silencieux.
 Les résultats nommés sont les fragments JSON validés par le contrôleur,
 avec leurs guillemets et la précision d’origine des nombres.
 

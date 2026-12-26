@@ -172,6 +172,53 @@
       },
       "additionalProperties": false
     },
+    "ActivationUsage": {
+      "description": "Measurements of one admitted activation.",
+      "type": "object",
+      "required": [
+        "activationId",
+        "agent",
+        "harness",
+        "metrics",
+        "model",
+        "status"
+      ],
+      "properties": {
+        "activationId": {
+          "description": "Flow-local activation.",
+          "type": "string"
+        },
+        "agent": {
+          "description": "Captured agent name.",
+          "type": "string"
+        },
+        "harness": {
+          "description": "Captured harness.",
+          "type": "string"
+        },
+        "metrics": {
+          "description": "Counters for this activation only.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetrics"
+            }
+          ]
+        },
+        "model": {
+          "description": "Captured model name, including any Start override.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Overall journal and primary token quality.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageStatus"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "ArgenticFinish": {
       "description": "How the accepted turn proposed completion.",
       "oneOf": [
@@ -794,6 +841,31 @@
           "additionalProperties": false
         },
         {
+          "description": "Read usage and per-counter coverage from a single snapshot.",
+          "type": "object",
+          "required": [
+            "op",
+            "query"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "usage"
+              ]
+            },
+            "query": {
+              "description": "Captured run identity.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RuntimeProjectionQuery030"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "List adapter capabilities and the allowed harnesses for this host.",
           "type": "object",
           "required": [
@@ -1120,6 +1192,14 @@
           "allOf": [
             {
               "$ref": "#/definitions/ChangePage"
+            }
+          ]
+        },
+        {
+          "description": "Measurements and coverage by agent, harness and model.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageReport"
             }
           ]
         },
@@ -2296,6 +2376,7 @@
                 "inspect",
                 "changes",
                 "subscribe",
+                "usage",
                 "session",
                 "response",
                 "humans"
@@ -2579,6 +2660,13 @@
           "type": "string",
           "enum": [
             "subscribe"
+          ]
+        },
+        {
+          "description": "Read the retained usage report.",
+          "type": "string",
+          "enum": [
+            "usage"
           ]
         },
         {
@@ -4608,6 +4696,314 @@
           "additionalProperties": false
         }
       ]
+    },
+    "UsageCoverage": {
+      "description": "Whether a counter covers all applicable observations in this snapshot.",
+      "oneOf": [
+        {
+          "description": "Every applicable observation supplied this value.",
+          "type": "string",
+          "enum": [
+            "complete"
+          ]
+        },
+        {
+          "description": "Some observations were lost, incomplete or inconsistent.",
+          "type": "string",
+          "enum": [
+            "partial"
+          ]
+        },
+        {
+          "description": "No usable value was reported, or this counter does not apply.",
+          "type": "string",
+          "enum": [
+            "unknown"
+          ]
+        }
+      ]
+    },
+    "UsageMetric": {
+      "description": "An exact sum of the available observations, with independent coverage.",
+      "type": "object",
+      "required": [
+        "coverage"
+      ],
+      "properties": {
+        "coverage": {
+          "description": "Completeness of this specific sum.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageCoverage"
+            }
+          ]
+        },
+        "value": {
+          "description": "Unsigned decimal string, or null when no value is known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "UsageMetrics": {
+      "description": "Token, cost and timing measurements. Never add cache or reasoning subsets to input or output. Durations can overlap across work.",
+      "type": "object",
+      "required": [
+        "cacheCreationTokens",
+        "cacheReadTokens",
+        "chargedTokens",
+        "costNanoUsd",
+        "elapsedMs",
+        "inputTokens",
+        "outputTokens",
+        "providerLatencyMs",
+        "reasoningTokens",
+        "retries",
+        "samples",
+        "wireAttempts"
+      ],
+      "properties": {
+        "cacheCreationTokens": {
+          "description": "Input tokens written to cache.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "cacheReadTokens": {
+          "description": "Input tokens read from cache.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "chargedTokens": {
+          "description": "Argentic work-budget debit, which may include estimated usage.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "costNanoUsd": {
+          "description": "Reported cost in billionths of a US dollar.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "elapsedMs": {
+          "description": "Sum of executor durations for external harnesses in milliseconds.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "inputTokens": {
+          "description": "Reported input tokens, including cache.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "outputTokens": {
+          "description": "Reported output tokens, including reasoning.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "providerLatencyMs": {
+          "description": "Sum of Argentic provider stream latencies in milliseconds.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "reasoningTokens": {
+          "description": "Reasoning tokens included in output.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "retries": {
+          "description": "Argentic retries within provider streams.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "samples": {
+          "description": "Provider streams for Argentic and usage samples for other harnesses.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        },
+        "wireAttempts": {
+          "description": "Argentic transport attempts, including retries.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetric"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "UsageReport": {
+      "description": "Captured measurements for one invocation. No provider, session or transport identifiers are returned.",
+      "type": "object",
+      "required": [
+        "activations",
+        "byAgent",
+        "byHarness",
+        "byModel",
+        "detailsTruncated",
+        "revision",
+        "scope",
+        "totals"
+      ],
+      "properties": {
+        "activations": {
+          "description": "First 100 admissions in ascending activation ID order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ActivationUsage"
+          }
+        },
+        "byAgent": {
+          "description": "Totals keyed by captured agent name.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/UsageTotals"
+          }
+        },
+        "byHarness": {
+          "description": "Totals keyed by captured harness.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/UsageTotals"
+          }
+        },
+        "byModel": {
+          "description": "Totals keyed by the model assigned to each activation at Start.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/UsageTotals"
+          }
+        },
+        "detailsTruncated": {
+          "description": "Further admissions were included only in the totals.",
+          "type": "boolean"
+        },
+        "revision": {
+          "description": "Flow revision at read time. Telemetry can advance independently.",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Run, source revision and snapshot checked against Start.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeProjectionScope030"
+            }
+          ]
+        },
+        "totals": {
+          "description": "All admitted agent activations.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageTotals"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "UsageStatus": {
+      "description": "Quality of an activation's journal and primary token counts. Optional counters such as reasoning and cost always have their own coverage.",
+      "oneOf": [
+        {
+          "description": "Closed journal with continuous token observations.",
+          "type": "string",
+          "enum": [
+            "complete"
+          ]
+        },
+        {
+          "description": "The journal lacks a final row, a sequence or a primary measurement.",
+          "type": "string",
+          "enum": [
+            "partial"
+          ]
+        },
+        {
+          "description": "No row was retained for this admission.",
+          "type": "string",
+          "enum": [
+            "missing"
+          ]
+        },
+        {
+          "description": "At least one row was malformed, unrelated or contradictory.",
+          "type": "string",
+          "enum": [
+            "inconsistent"
+          ]
+        }
+      ]
+    },
+    "UsageTotals": {
+      "description": "Totals for one group, including disjoint counts of degraded activations.",
+      "type": "object",
+      "required": [
+        "activations",
+        "inconsistent",
+        "metrics",
+        "missing",
+        "partial"
+      ],
+      "properties": {
+        "activations": {
+          "description": "Number of admissions.",
+          "type": "string"
+        },
+        "inconsistent": {
+          "description": "Admissions with a malformed, unrelated or contradictory observation.",
+          "type": "string"
+        },
+        "metrics": {
+          "description": "Independent sums over the applicable admissions.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageMetrics"
+            }
+          ]
+        },
+        "missing": {
+          "description": "Admissions without any retained measurement.",
+          "type": "string"
+        },
+        "partial": {
+          "description": "Admissions with incomplete coverage of the journal or primary tokens.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

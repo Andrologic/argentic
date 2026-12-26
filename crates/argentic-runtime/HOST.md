@@ -246,6 +246,7 @@ receipt IDs, revisions and cursors as opaque.
 | `active_runs`, `shutdown_started` | No arguments | Run IDs that need shutdown consent or whether admission has closed |
 | `shutdown`, `drain_on_disconnect`, `close` | An approved run-ID list for shutdown. Disconnect drainage uses the caller's prior consent. | Completion or failure |
 | `read_argentic_session_checkpoint`, `read_argentic_publication_summary` | Run and activation IDs | Optional eligible checkpoint or publication summary |
+| `usage` | Borrowed projection query | [UsageReport](../../docs/usage.md) with retention and coverage by metric |
 | `read_argentic_response` | Run and activation IDs | Accepted turn's text, finish mode and named results for Argentic, Claude Code or OpenCode |
 | `read_argentic_publication_intents`, `read_agent_mcp_http_intents` | Run ID | Unsettled publication or HTTP intent records |
 | `with_max_in_flight_starts`, `with_max_active_runs`, `with_max_active_work_per_run`, `with_delivery_backlog_limits` | Positive admission, work or backlog limits | Configured host |
@@ -1523,6 +1524,7 @@ snapshot identities, human request ids, revisions or decisions.
 ```text
 {"op":"inspect","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT,"snapshotId":null}}
 {"op":"changes","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
+{"op":"usage","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
 {"op":"subscribe","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT},"after":CURSOR_OBJECT,"waitMs":25000}
 {"op":"capabilities"}
 {"op":"session","systemStartId":"SYSTEM","activationId":"ACTIVATION"}
@@ -2224,10 +2226,21 @@ identity are rechecked with retained input guards. Changes are refused until a
 new process explicitly approves its inputs. `close` succeeds only after a
 successful native shutdown; dropping the host is not a Stop receipt.
 
+### Cross-harness usage
+
+Send `{"op":"usage","query":…}` with the same query as `inspect`. The
+[usage guide](../../docs/usage.md) covers counters, confidence and groupings.
+The first 100 activations have individual details. The totals cover all
+admitted activations in one SQLite snapshot. Unknown counters stay null.
+The report only attributes amounts supplied by the harness. A missing cost
+does not mean a free request. A usage notification can precede settlement.
+
 ### Argentic provider usage journal
 
 The `engine_argentic_usage` table in the standalone SQLite store records
-usage for native Argentic activations. Its key is
+usage for native Argentic activations. For Codex, Claude Code and OpenCode,
+it retains a single `harness.workUsage` sample summary at sequence zero for
+each measured attempt. Its key is
 `(system_id, invocation_id, activation_id, attempt_id, sequence)`. For one
 attempt, read `entry_json` in ascending `sequence` order.
 

@@ -79,8 +79,8 @@ de raisonnement (`reasoningTokens`) sont déjà inclus dans `outputTokens`.
 |---|---|
 | Argentic | Une ligne `argentic.providerUsage` par flux fournisseur. Le bilan `argentic.workUsage` confirme le budget de travail et les tentatives réseau. |
 | Codex | Variations des compteurs cumulés du fil pour le tour courant. Les répétitions sont écartées. Après une lacune, seul le dernier appel attribuable peut être retenu avec une couverture partielle. |
-| Claude Code | Les compteurs et le champ `total_cost_usd` des résultats terminaux reconnus, y compris les tours de correction. |
-| OpenCode | Les compteurs et le champ `cost` de chaque étape terminée et reconnue. |
+| Claude Code | Jetons du tour et variation du montant cumulé `total_cost_usd` de la session, y compris les tours de correction. |
+| OpenCode | Compteurs et montant `cost` de chaque étape terminée et reconnue. Une tentative relancée sans bilan rend la couverture partielle. |
 
 Pour Argentic, `chargedTokens` indique le débit du budget de travail.
 Ce débit peut comporter une estimation si le fournisseur ne donne pas sa
@@ -98,6 +98,14 @@ dollar le plus proche, avec arrondi supérieur à mi-chemin. Par exemple,
 `"1250000"` représente 0,00125 USD. Aucun tarif n’est appliqué par
 Argentic. Ces mesures ne garantissent pas le montant facturé. Le coût
 reste inconnu pour Argentic et Codex.
+
+Claude Code et OpenCode peuvent renvoyer uniquement des zéros quand le
+fournisseur omet les compteurs. Dans ce cas les jetons restent inconnus.
+OpenCode peut aussi produire un coût nul en l’absence de tarif connu.
+Argentic traite ce montant comme inconnu. Pour Claude Code, une lacune
+ou une baisse du montant cumulé impose de retrouver une référence avant
+de calculer une nouvelle différence. Pour les deux harnais, un résultat
+d’échec reconnu peut contribuer à un sous-total sans valider la réponse.
 
 ## Lire les temps et les tentatives
 

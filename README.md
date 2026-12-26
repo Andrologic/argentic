@@ -32,7 +32,8 @@ ont les droits de l’opérateur. Réservez ce répertoire privé à l’hôte.
 
 - `capabilities` indique les harnais enregistrés et autorisés. `preflight` vérifie le workflow choisi.
 - `changes` lit l’état et les demandes humaines. `subscribe` reprend au dernier curseur enregistré.
-- `session` décrit l’activation et son instance. `response` relit le tour accepté.
+- [`session`](docs/harness-sessions.md) décrit l’activation et son instance. `response` relit le tour accepté.
+- [`usage`](docs/usage.md) détaille les jetons, les coûts déclarés et les mesures manquantes par agent, modèle et harnais.
 - `--resume-after-restart` active la reprise des exécutions éligibles après un arrêt brutal de l’hôte.
 
 Avant d’ouvrir une base existante avec cette version de développement,
