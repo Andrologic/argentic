@@ -152,6 +152,7 @@ pub(crate) async fn emitted_by_resume(
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT o.effect_json, e.event_id, e.event_json, e.receipt_json
          FROM engine_flow030_outbox o JOIN engine_flow030_events e USING(system_id,invocation_id,event_id)
+         JOIN engine_flow030_runs f USING(system_id,invocation_id)
          JOIN engine_flow030_events t ON t.system_id=e.system_id AND t.invocation_id=e.invocation_id
            AND t.rowid < e.rowid AND t.receipt_json IS NOT NULL AND t.diagnostic_json IS NULL
            AND t.event_json ->> '$.kind.WorkResult.work.activationId'=?4
@@ -160,9 +161,11 @@ pub(crate) async fn emitted_by_resume(
            AND t.event_json ->> '$.kind.WorkResult.physical.native_receipt_id'<>''
          WHERE o.system_id=?1 AND o.invocation_id=?2 AND e.receipt_json IS NOT NULL
            AND e.event_id LIKE 'operator:%' AND e.diagnostic_json IS NULL
+           AND f.plan_json ->> '$.versions.contract'=?6
            AND o.effect_json ->> '$.kind.reference.prepareId'=?3
            AND EXISTS(SELECT 1 FROM engine_flow030_events p WHERE p.system_id=?1 AND p.invocation_id=?2
                AND p.rowid<t.rowid AND p.receipt_json IS NOT NULL AND p.diagnostic_json IS NULL
+               AND p.event_id LIKE 'operator:%'
                AND json_type(p.event_json,'$.kind.Operator.Pause')='object'
                AND NOT EXISTS(SELECT 1 FROM engine_flow030_events r WHERE r.system_id=?1 AND r.invocation_id=?2
                    AND r.rowid>p.rowid AND r.rowid<e.rowid AND r.receipt_json IS NOT NULL
@@ -173,6 +176,7 @@ pub(crate) async fn emitted_by_resume(
     .bind(&reference.prepare_id)
     .bind(&producer.activation_id)
     .bind(&producer.output_json)
+    .bind(argentic_core::AGSDL_070)
     .fetch_all(&mut *db)
     .await?;
     let [(effect, event_id, raw, receipt)] = rows.as_slice() else {
@@ -198,6 +202,28 @@ pub(crate) async fn emitted_by_resume(
                     if r == *reference && p == *producer))
 }
 
+/// Preparing a route is local. Its claim, receipt and admission of the
+/// resulting effects commit together. Never reuse a pending row if a
+/// preparation receipt already exists or its originating event is unknown.
+pub(crate) async fn unclaimed_continuation(
+    db: &mut sqlx::SqliteConnection,
+    reference: &super::PrepareRef030,
+    producer: &super::Producer030,
+) -> flow_store030::StoreResult<bool> {
+    let absent: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM engine_flow030_preparations
+         WHERE system_id=? AND invocation_id=? AND prepare_id=?)",
+    )
+    .bind(&reference.identity.system_start_id)
+    .bind(&reference.identity.flow_invocation_id)
+    .bind(&reference.prepare_id)
+    .fetch_one(&mut *db)
+    .await?;
+    Ok(absent
+        && (emitted_by_wake(db, reference, producer).await?
+            || emitted_by_resume(db, reference, producer).await?))
+}
+
 /// A process can die between attesting, preparing and claiming the next
 /// occurrence. Keep those rows immutable and check their actual writers.
 pub(crate) async fn route_owner_matches(
@@ -210,5 +236,6 @@ pub(crate) async fn route_owner_matches(
     Ok(recorded == current
         || (super::recovery::previous_owner(db, &reference.identity, recorded.0, Some(recorded.1))
             .await?
-            && emitted_by_wake(db, reference, producer).await?))
+            && (emitted_by_wake(db, reference, producer).await?
+                || emitted_by_resume(db, reference, producer).await?)))
 }

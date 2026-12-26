@@ -100,13 +100,20 @@ async fn resumed_agent_origin(
     }
     // A wait following ResumeRun must carry exactly the previously attested
     // producer and source, even if the wait also crossed another restart.
-    let resumed: Vec<String> = sqlx::query_scalar(
-        "SELECT p.reference_json FROM engine_flow030_route_source_attestations s
-         JOIN engine_flow030_preparations p USING(system_id,invocation_id,prepare_id,owner_epoch,generation,source_json,producer_json)
+    let resumed = sqlx::query(
+        "SELECT p.reference_json,p.owner_epoch,p.generation,
+                s.owner_epoch AS source_epoch,s.generation AS source_generation
+         FROM engine_flow030_route_source_attestations s
+         JOIN engine_flow030_preparations p USING(system_id,invocation_id,prepare_id,source_json,producer_json)
          JOIN engine_flow030_outbox e ON e.system_id=s.system_id AND e.invocation_id=s.invocation_id
             AND e.effect_id=s.preparation_effect_id AND e.event_id LIKE 'operator:%' AND e.status='settled'
+            AND e.owner_epoch=p.owner_epoch
+         JOIN engine_flow030_owners a USING(system_id,invocation_id,capture_sha256)
          WHERE s.system_id=? AND s.invocation_id=? AND s.receipt_kind='agentWork'
-           AND s.producer_json=? AND s.source_json=? AND s.capture_sha256=?",
+           AND s.producer_json=? AND s.source_json=? AND s.capture_sha256=?
+           AND ((p.owner_epoch=a.owner_epoch AND p.generation=a.generation) OR
+             EXISTS(SELECT 1 FROM engine_flow030_previous_owners h WHERE h.system_id=s.system_id
+               AND h.invocation_id=s.invocation_id AND h.owner_epoch=p.owner_epoch AND h.generation=p.generation))",
     )
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)
@@ -116,8 +123,26 @@ async fn resumed_agent_origin(
     .fetch_all(&mut *db)
     .await?;
     if let [previous] = resumed.as_slice() {
-        let reference: PrepareRef030 = serde_json::from_str(previous)?;
-        if reference.identity == *id && emitted_by_resume(db, &reference, producer).await? {
+        // The source may have been attested just before the cut and the
+        // preparation committed by the replacement writer. Check both.
+        let reference: PrepareRef030 = serde_json::from_str(previous.try_get("reference_json")?)?;
+        if reference.identity == *id
+            && emitted_by_resume(db, &reference, producer).await?
+            && crate::engine::flow::wait::route_owner_matches(
+                db,
+                &reference,
+                producer,
+                (
+                    previous.try_get("source_epoch")?,
+                    previous.try_get("source_generation")?,
+                ),
+                (
+                    previous.try_get("owner_epoch")?,
+                    previous.try_get("generation")?,
+                ),
+            )
+            .await?
+        {
             return Ok(Some(origin));
         }
     }

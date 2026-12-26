@@ -921,7 +921,7 @@ async fn paused_checkpoint_refuses_missing_or_misbound_approval_evidence() {
 
 #[tokio::test]
 async fn paused_checkpoint_recovers_only_a_finished_agent_and_continues_its_result() {
-    for damage in [false, true] {
+    for (damage, resume_before_cut) in [(false, false), (true, false), (false, true)] {
         let mut server = mock_chat::Server::start().await;
         let temp = agent_document(&server, "alpha");
         let root = temp.path();
@@ -953,6 +953,13 @@ async fn paused_checkpoint_recovers_only_a_finished_agent_and_continues_its_resu
         .await
         .unwrap();
         settled_pause(&mut before, &scope).await;
+        let resume = json!({"op":"controlRun","input":{"scope":projection,
+            "requestId":"resume","action":{"kind":"resumeRun"}}});
+        let receipt = if resume_before_cut {
+            Some(before.result(resume.clone()).await)
+        } else {
+            None
+        };
         before.child.kill().await.unwrap();
         if damage {
             let mut db = fixture_connection(root).await;
@@ -965,19 +972,24 @@ async fn paused_checkpoint_recovers_only_a_finished_agent_and_continues_its_resu
             db.close().await.unwrap();
         }
         let mut after = Process::open(root, POLICY, true).await;
-        assert!(!server.has_pending_request());
+        if !resume_before_cut {
+            assert!(!server.has_pending_request());
+        }
         if damage {
             assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
             assert_eq!(owner_transfers(root).await, 0);
         } else {
+            let page = after.result(json!({"op":"inspect","query":scope})).await;
+            assert_eq!(page["verdict"], Value::Null, "{page}");
+            // The public projection omits false boolean flags.
             assert_eq!(
-                after.result(json!({"op":"inspect","query":scope})).await["paused"],
-                true
+                page.get("paused"),
+                (!resume_before_cut).then_some(&Value::Bool(true))
             );
-            after
-                .result(json!({"op":"controlRun","input":{"scope":projection,
-                "requestId":"resume","action":{"kind":"resumeRun"}}}))
-                .await;
+            let accepted = after.result(resume).await;
+            if let Some(recorded) = receipt {
+                assert_eq!(accepted, recorded);
+            }
             let work = server
                 .next_for("deferred agent result after two waits")
                 .await;

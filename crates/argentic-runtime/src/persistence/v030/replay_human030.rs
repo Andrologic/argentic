@@ -747,16 +747,16 @@ pub(super) async fn verify(
                     "tick" => json!({"kind":"tick"}),
                     _ => return Err("Unexpected pending clock operation".into()),
                 };
+                let expected_event = serde_json::to_string(&json!({
+                    "owner":owner, "eventId":ticket.event_id, "nowMs":now.to_string(), "event":expected
+                }))?;
                 require(
                     uuid::Uuid::try_parse(&ticket.event_id).is_ok_and(|id| {
                         id.get_version_num() == 4
                             && id.get_variant() == uuid::Variant::RFC4122
                             && id.to_string() == ticket.event_id
                     }) && ticket.options_json == r#"{"maxSliceMs":2147483647}"#
-                        && ticket.event_json
-                            == json!({"owner":owner, "eventId":ticket.event_id,
-                            "nowMs":now.to_string(), "event":expected})
-                            .to_string()
+                        && ticket.event_json == expected_event
                         && serde_json::to_string(&ticket)?
                             == row.try_get::<&str, _>("ticket_json")?,
                     "Invalid paused clock reservation",

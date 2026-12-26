@@ -366,7 +366,8 @@ async fn restartable_effects(
                             && entry.producer == *producer
                             && entry.status == "pending"
                     })
-                    && super::wait::emitted_by_wake(db, reference, producer)
+                    && !row.try_get::<bool, _>("call_reserved")?
+                    && super::wait::unclaimed_continuation(db, reference, producer)
                         .await
                         .map_err(super::store_error)?
                 {

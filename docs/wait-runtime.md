@@ -67,6 +67,15 @@ acquittement ou d’une observation de l’heure si la réservation correspond
 exactement au journal et à la demande acquittée. Toute autre lacune
 empêche la reprise de ce résultat.
 
+Si la coupure arrive juste après la validation de `resumeRun`, la préparation
+de la route peut rester en file. L’hôte vérifie que la pause a précédé le
+résultat et que le reçu de reprise autorise exactement cette préparation.
+Il conserve toute attestation de source enregistrée avant la coupure et
+contrôle son propriétaire. Il refuse de réutiliser cette opération en
+présence d’une remise, d’une réservation d’appel ou d’un reçu de préparation.
+Une nouvelle commande de reprise portant le même identifiant retrouve le
+reçu initial.
+
 ## Reprendre après une coupure
 
 1. Rouvrez l’hôte avec les mêmes autorisations et la reprise activée.
@@ -153,7 +162,9 @@ coupures pendant la préparation de la route, avant la livraison d’un
 `onError`. Ce profil ne revendique pas les deux extensions facultatives
 `resumeCall` et `resumeSession`. Le deuxième groupe vérifie les refus avant
 démarrage, la reprise des deux côtés de la remise d’une approbation
-parallèle et le refus d’une ancienne prise en charge incertaine.
+parallèle et le refus d’une ancienne prise en charge incertaine. Il simule
+aussi des coupures pendant l’acquittement et juste après `resumeRun`,
+avec et sans attestation de source.
 Le troisième arrête brutalement puis relance le processus réel avec une
 base privée temporaire. Ses tests de conversation utilisent un serveur de
 modèle simulé sur l’interface de bouclage locale.

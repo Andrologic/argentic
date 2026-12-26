@@ -154,12 +154,10 @@ impl Host {
             if self.qualify_wait_agents(&document, &plan.steps).is_err() {
                 return Ok(None);
             }
-            if state.paused {
-                let Some(results) = paused_results(db, state, &plan).await? else {
-                    return Ok(None);
-                };
-                deferred = results;
-            }
+            let Some(results) = paused_results(db, state, &plan).await? else {
+                return Ok(None);
+            };
+            deferred = results;
         }
         let checkpoint = match approval_checkpoint(db, capture, state, approvals, &deferred).await {
             Ok(checkpoint) => checkpoint,
@@ -230,19 +228,35 @@ async fn paused_results(
     state: &FlowState030,
     plan: &FlowPlan030,
 ) -> Result<Option<PausedResults>> {
+    let mut pending = Vec::new();
+    if state.paused {
+        for action in &state.operator_deferred {
+            if let DeferredOperator030::Result {
+                activation_id,
+                origin_event_id,
+            } = action
+            {
+                pending.push((activation_id, "deferred", origin_event_id.is_some()));
+            }
+        }
+    }
+    // A cut just after ResumeRun has consumed the deferred list, but the
+    // same physical result now owns a still-unclaimed route. The transfer
+    // also verifies that outbox effect and the complete operator journal.
+    for p in state.preparations.iter().filter(|p| p.status == "pending") {
+        match crate::engine::flow::wait::emitted_by_resume(db, &p.reference, &p.producer).await {
+            Ok(true) => pending.push((&p.reference.activation_id, "preparing", false)),
+            Ok(false) => (),
+            Err(StoreError030::Sql(error)) => return Err(error.into()),
+            Err(_) => return Ok(None),
+        }
+    }
     let mut results = PausedResults::default();
-    for action in &state.operator_deferred {
-        let DeferredOperator030::Result {
-            activation_id,
-            origin_event_id,
-        } = action
-        else {
-            continue;
-        };
+    for (activation_id, phase, failed) in pending {
         let Some(a) = state.activations.iter().find(|a| a.id == *activation_id) else {
             return Ok(None);
         };
-        if a.phase != "deferred"
+        if a.phase != phase
             || a.physical
             || a.stop_effect_id.is_some()
             || a.start_effect_id.is_none()
@@ -252,7 +266,7 @@ async fn paused_results(
             return Ok(None);
         }
         if a.agent.is_some() {
-            if origin_event_id.is_some()
+            if failed
                 || !matches!(a.result, Some(WorkResultRecord030::Completed { .. }))
                 || results.agent.replace(a.id.clone()).is_some()
             {
@@ -692,8 +706,17 @@ async fn accepted_event(
 #[cfg(test)]
 mod waits {
     use super::*;
-    use crate::standalone::HostOptions;
-    use std::collections::BTreeSet;
+    use crate::api::{
+        OperatorAction, OperatorRequest, RuntimeProjectionQuery030, RuntimeProjectionScope030,
+    };
+    use crate::persistence::{
+        dto::EngineEntry,
+        flow030::FlowIdentity030,
+        public030::{HumanScope030, PublicHumanRequest030},
+    };
+    use crate::standalone::{HostOptions, HumanSubmission, ReplayStatus};
+    use std::{collections::BTreeSet, time::Duration};
+    use tokio::time::timeout;
 
     #[tokio::test]
     async fn restart_finishes_only_the_unpublished_parallel_approval_at_its_original_time() {
@@ -713,16 +736,68 @@ mod waits {
     #[tokio::test]
     async fn paused_approval_settles_only_an_exact_pending_clock_ack() {
         for damaged in [false, true] {
-            approval_crash("clock.reserved", damaged).await;
+            crash_before_clock_ack(damaged).await;
         }
     }
 
-    async fn approval_crash(point: &'static str, damaged: bool) {
-        use crate::persistence::{dto::EngineEntry, public030::HumanScope030};
-        use crate::standalone::HumanSubmission;
-        use std::time::Duration;
-        use tokio::time::timeout;
+    const POLICY: &[u8] = br#"{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"sourceRevision":"1","permissions":"workspace","readOnly":false}"#;
 
+    async fn open_review(temp: &tempfile::TempDir) -> Host {
+        let root = temp.path();
+        Host::open_resuming(
+            HostOptions::new(
+                &root.join("data"),
+                &root.join("workspace"),
+                &root.join("source.json"),
+                &root.join("policy.json"),
+                &crate::source::sha256(POLICY),
+            ),
+            &BTreeSet::new(),
+            Ok,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn submit(
+        scope: &HumanScope030,
+        request: PublicHumanRequest030,
+        answer: &str,
+    ) -> HumanSubmission {
+        HumanSubmission {
+            answer_id: Some(answer.to_owned()),
+            scope: scope.clone(),
+            request_id: request.id,
+            expected_revision: request.revision,
+            answer: crate::api::HumanAnswer030::Approval {
+                choice: "yes".into(),
+                comment: "Approved".into(),
+            },
+        }
+    }
+
+    fn operator(
+        id: &FlowIdentity030,
+        scope: &HumanScope030,
+        action: OperatorAction,
+    ) -> OperatorRequest {
+        OperatorRequest {
+            scope: RuntimeProjectionScope030 {
+                system_start_id: id.system_start_id.clone(),
+                snapshot_id: id.snapshot_id.clone(),
+                source: scope.source.clone(),
+            },
+            request_id: if action == OperatorAction::PauseRun {
+                "pause"
+            } else {
+                "resume"
+            }
+            .into(),
+            action,
+        }
+    }
+
+    async fn review() -> (tempfile::TempDir, Host, FlowIdentity030, HumanSubmission) {
         let document = json!({
             "contract":"agsdl-0.7.0","id":"cross-approval","agents":{},
             "flow":{"entry":"root","steps":{
@@ -733,24 +808,10 @@ mod waits {
             }}
         });
         let temp = tempfile::tempdir().unwrap();
-        let data = temp.path().join("data");
-        let workspace = temp.path().join("workspace");
-        let policy = temp.path().join("policy.json");
-        let source = temp.path().join("source.json");
-        let approval = br#"{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"sourceRevision":"1","permissions":"workspace","readOnly":false}"#;
-        std::fs::create_dir(&workspace).unwrap();
-        std::fs::write(&policy, approval).unwrap();
-        std::fs::write(&source, document.to_string()).unwrap();
-        let digest = crate::source::sha256(approval);
-        let allowed = BTreeSet::new();
-        let open = || {
-            Host::open_resuming(
-                HostOptions::new(&data, &workspace, &source, &policy, &digest),
-                &allowed,
-                Ok,
-            )
-        };
-        let host = open().await.unwrap();
+        std::fs::create_dir(temp.path().join("workspace")).unwrap();
+        std::fs::write(temp.path().join("policy.json"), POLICY).unwrap();
+        std::fs::write(temp.path().join("source.json"), document.to_string()).unwrap();
+        let host = open_review(&temp).await;
         let start = host
             .start(
                 "start".into(),
@@ -766,17 +827,6 @@ mod waits {
         let scope = HumanScope030 {
             system_start_id: id.system_start_id.clone(),
             source: start.capture.source,
-        };
-        let submit = |request: crate::persistence::public030::PublicHumanRequest030,
-                      answer: &str| HumanSubmission {
-            answer_id: Some(answer.to_owned()),
-            scope: scope.clone(),
-            request_id: request.id,
-            expected_revision: request.revision,
-            answer: crate::api::HumanAnswer030::Approval {
-                choice: "yes".into(),
-                comment: "Approved".into(),
-            },
         };
         let root = timeout(Duration::from_secs(10), async {
             loop {
@@ -795,64 +845,190 @@ mod waits {
         })
         .await
         .unwrap();
+        (temp, host, id, submit(&scope, root, "first"))
+    }
+
+    async fn crash_before_clock_ack(damaged: bool) {
+        let (temp, host, id, answer) = review().await;
         let runtime = host.engine.flow030();
-        if point == "clock.reserved" {
-            let query: crate::api::RuntimeProjectionQuery030 = serde_json::from_value(
-                json!({"systemStartId":id.system_start_id,"source":scope.source}),
-            )
-            .unwrap();
-            let pause = serde_json::from_value(json!({"scope":{"systemStartId":id.system_start_id,
-                "snapshotId":id.snapshot_id,"source":scope.source},
-                "requestId":"pause","action":{"kind":"pauseRun"}}))
-            .unwrap();
-            host.control_run(pause).await.unwrap();
-            let gap = runtime.install_nth_operator_test_hook(point, 2);
-            let request = root.id.clone();
-            host.submit_person(submit(root, "first")).await.unwrap();
-            timeout(Duration::from_secs(10), gap.reached())
-                .await
-                .unwrap();
-            let retained: String = sqlx::query_scalar(
-                "SELECT ticket_json FROM engine_flow030_clock_events WHERE output_json IS NULL",
-            )
-            .fetch_one(&host.pool)
+        let query = RuntimeProjectionQuery030 {
+            system_start_id: id.system_start_id.clone(),
+            source: answer.scope.source.clone(),
+            snapshot_id: None,
+        };
+        host.control_run(operator(&id, &answer.scope, OperatorAction::PauseRun))
             .await
             .unwrap();
-            let mut ticket: crate::agsdl_host_clock030::HostClockInput030 =
-                serde_json::from_str(&retained).unwrap();
-            let mut event: Value = serde_json::from_str(&ticket.event_json).unwrap();
-            assert_eq!(event["event"], json!({"kind":"ack","requestId":request}));
+        let gap = runtime.install_nth_operator_test_hook("clock.reserved", 2);
+        let request = answer.request_id.clone();
+        host.submit_person(answer).await.unwrap();
+        timeout(Duration::from_secs(10), gap.reached())
+            .await
+            .unwrap();
+        let retained: String = sqlx::query_scalar(
+            "SELECT ticket_json FROM engine_flow030_clock_events WHERE output_json IS NULL",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        let mut ticket: crate::agsdl_host_clock030::HostClockInput030 =
+            serde_json::from_str(&retained).unwrap();
+        let mut event: Value = serde_json::from_str(&ticket.event_json).unwrap();
+        assert_eq!(event["event"], json!({"kind":"ack","requestId":request}));
+        assert_eq!(
+            host.verify(&query).await.unwrap().status,
+            ReplayStatus::Unsettled
+        );
+        runtime
+            .supervisors
+            .crash_operator_fixture(&id.system_start_id)
+            .await;
+        if damaged {
+            // Preserve both identifiers and the request. An extended ack
+            // still cannot have been emitted by the native broker.
+            event["event"]["extra"] = json!(true);
+            ticket.event_json = event.to_string();
+            let mut tx = host.pool.begin().await.unwrap();
+            sqlx::query("DROP TRIGGER engine_flow030_clock_ticket_immutable")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let changed = sqlx::query(
+                "UPDATE engine_flow030_clock_events SET ticket_json=?
+                 WHERE ticket_json=? AND output_json IS NULL",
+            )
+            .bind(serde_json::to_string(&ticket).unwrap())
+            .bind(&retained)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            sqlx::query(concat!(
+                "CREATE TRIGGER engine_flow030_clock_ticket_immutable BEFORE UPDATE OF ticket_json ",
+                "ON engine_flow030_clock_events\nBEGIN SELECT RAISE(ABORT,'immutable clock ticket'); END"
+            )).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        host.pool.close().await;
+        drop(host);
+        let after = open_review(&temp).await;
+        assert_eq!(after.runs().await.unwrap()[0].interrupted, damaged);
+        let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
+            .fetch_one(&after.pool)
+            .await
+            .unwrap();
+        assert_eq!(owners, i64::from(!damaged));
+        if !damaged {
+            let committed: bool = sqlx::query_scalar(
+                "SELECT output_json IS NOT NULL FROM engine_flow030_clock_events WHERE ticket_json=?",
+            )
+            .bind(retained).fetch_one(&after.pool).await.unwrap();
+            assert!(committed);
             assert_eq!(
-                host.verify(&query).await.unwrap().status,
-                crate::standalone::ReplayStatus::Unsettled
+                after.verify(&query).await.unwrap().status,
+                ReplayStatus::Consistent
             );
+            assert!(after.projection(query, None).await.unwrap().paused);
+        }
+        after.drain_on_disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_after_resume_only_continues_an_unclaimed_route() {
+        for (attested, damaged) in [(false, false), (true, false), (true, true)] {
+            let (temp, host, id, answer) = review().await;
+            let scope = answer.scope.clone();
+            host.control_run(operator(&id, &scope, OperatorAction::PauseRun))
+                .await
+                .unwrap();
+            let runtime = host.engine.flow030();
+            let ack = runtime.install_nth_operator_test_hook("clock.reserved", 2);
+            host.submit_person(answer).await.unwrap();
+            timeout(Duration::from_secs(10), ack.reached())
+                .await
+                .unwrap();
+            ack.release();
+            // The operator owns the admission and dispatcher locks until
+            // this yield, immediately after committing the resume receipt.
+            let gap = runtime.install_operator_test_hook("operator.return");
+            let resume = operator(&id, &scope, OperatorAction::ResumeRun);
+            let mut action = Box::pin(host.control_run(resume.clone()));
+            timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = gap.reached() => (),
+                    result = &mut action => panic!("Resume returned early: {result:?}"),
+                }
+            })
+            .await
+            .unwrap();
             runtime
                 .supervisors
                 .crash_operator_fixture(&id.system_start_id)
                 .await;
-            if damaged {
-                // Preserve both identifiers and the request. An extended ack
-                // still cannot have been emitted by the native broker.
-                event["event"]["extra"] = json!(true);
-                ticket.event_json = event.to_string();
+            drop(action);
+            let (effect, receipt): (String, String) = sqlx::query_as(
+                "SELECT o.effect_id,e.receipt_json FROM engine_flow030_outbox o
+                 JOIN engine_flow030_events e USING(system_id,invocation_id,event_id)
+                 WHERE o.status='pending' AND e.event_json ->> '$.kind.Operator'='ResumeRun'
+                   AND o.effect_json ->> '$.kind.kind'='prepareRoute'",
+            )
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+            if attested {
+                let lease = host.engine.start_lease().await.unwrap();
+                let owner = lease.owner(&id.system_start_id).unwrap();
+                let view = crate::engine::flow::inspect_run_with_lease(
+                    runtime,
+                    &host.engine,
+                    &host.pool,
+                    &owner,
+                    &lease,
+                )
+                .await
+                .unwrap();
+                let preparation = view
+                    .flow
+                    .state
+                    .preparations
+                    .iter()
+                    .find(|p| p.status == "pending")
+                    .unwrap();
+                let writer = crate::engine::route::attestations::RouteAttestor030::capture(
+                    &host.engine,
+                    &owner,
+                )
+                .await
+                .unwrap();
                 let mut tx = host.pool.begin().await.unwrap();
-                sqlx::query("DROP TRIGGER engine_flow030_clock_ticket_immutable")
-                    .execute(&mut *tx)
+                writer
+                    .attest_source_tx(
+                        &mut tx,
+                        &lease,
+                        runtime,
+                        &view.capture,
+                        &preparation.reference,
+                    )
                     .await
                     .unwrap();
-                let changed = sqlx::query(
-                    "UPDATE engine_flow030_clock_events SET ticket_json=? WHERE ticket_json=? AND output_json IS NULL")
-                    .bind(serde_json::to_string(&ticket).unwrap()).bind(&retained)
-                    .execute(&mut *tx).await.unwrap();
-                assert_eq!(changed.rows_affected(), 1);
-                sqlx::query(
-                    "CREATE TRIGGER engine_flow030_clock_ticket_immutable BEFORE UPDATE OF ticket_json ON engine_flow030_clock_events\nBEGIN SELECT RAISE(ABORT,'immutable clock ticket'); END"
-                ).execute(&mut *tx).await.unwrap();
                 tx.commit().await.unwrap();
+            }
+            if damaged {
+                // A receipt contradicts the pending flag. Reusing the
+                // preparation here could repeat a previously committed job.
+                let recorded = sqlx::query(
+                    "INSERT INTO engine_flow030_preparations
+                     SELECT o.system_id,o.invocation_id,o.effect_json ->> '$.kind.reference.prepareId',
+                       'already-prepared',o.owner_epoch,h.generation,
+                       o.effect_json ->> '$.kind.reference',o.effect_json ->> '$.kind.producer','{}','[]','{}'
+                     FROM engine_flow030_outbox o JOIN engine_flow030_owners h USING(system_id,invocation_id)
+                     WHERE o.effect_id=?"
+                ).bind(&effect).execute(&host.pool).await.unwrap();
+                assert_eq!(recorded.rows_affected(), 1);
             }
             host.pool.close().await;
             drop(host);
-            let after = open().await.unwrap();
+            let after = open_review(&temp).await;
             assert_eq!(after.runs().await.unwrap()[0].interrupted, damaged);
             let owners: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
@@ -861,21 +1037,58 @@ mod waits {
                     .unwrap();
             assert_eq!(owners, i64::from(!damaged));
             if !damaged {
-                let committed: bool = sqlx::query_scalar(
-                    "SELECT output_json IS NOT NULL FROM engine_flow030_clock_events WHERE ticket_json=?")
-                    .bind(retained).fetch_one(&after.pool).await.unwrap();
-                assert!(committed);
                 assert_eq!(
-                    after.verify(&query).await.unwrap().status,
-                    crate::standalone::ReplayStatus::Consistent
+                    after.control_run(resume).await.unwrap(),
+                    serde_json::from_str::<FlowReceipt030>(&receipt).unwrap()
                 );
-                assert!(after.projection(query, None).await.unwrap().paused);
+                let left = timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some(request) = after
+                            .humans(scope.clone(), None)
+                            .await
+                            .unwrap()
+                            .requests
+                            .into_iter()
+                            .find(|r| r.status == "open")
+                        {
+                            break request;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                after
+                    .submit_person(submit(&scope, left, "second"))
+                    .await
+                    .unwrap();
+                timeout(
+                    Duration::from_secs(10),
+                    after.engine.flow030().supervisors.wait(&id.system_start_id),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let query = RuntimeProjectionQuery030 {
+                    system_start_id: id.system_start_id.clone(),
+                    source: scope.source.clone(),
+                    snapshot_id: None,
+                };
+                let report = after.verify(&query).await.unwrap();
+                assert_eq!(report.verdict.as_deref(), Some("succeeded"));
+                assert_eq!(report.status, ReplayStatus::Consistent);
+                assert_eq!(after.humans(scope, None).await.unwrap().total, "2");
             }
             after.drain_on_disconnect().await.unwrap();
-            return;
         }
+    }
+
+    async fn approval_crash(point: &'static str, damaged: bool) {
+        let (temp, host, id, answer) = review().await;
+        let scope = answer.scope.clone();
+        let runtime = host.engine.flow030();
         let gap = runtime.install_operator_test_hook(point);
-        host.submit_person(submit(root, "first")).await.unwrap();
+        host.submit_person(answer).await.unwrap();
         timeout(Duration::from_secs(10), gap.reached())
             .await
             .unwrap();
@@ -917,7 +1130,7 @@ mod waits {
         host.pool.close().await;
         drop(host);
 
-        let after = open().await.unwrap();
+        let after = open_review(&temp).await;
         if damaged {
             assert!(after.runs().await.unwrap()[0].interrupted);
             assert_eq!(after.humans(scope.clone(), None).await.unwrap().total, "1");
@@ -956,7 +1169,10 @@ mod waits {
             assert_eq!(recorded.0, receipt);
             assert_eq!(recorded.1, started);
         }
-        after.submit_person(submit(left, "second")).await.unwrap();
+        after
+            .submit_person(submit(&scope, left, "second"))
+            .await
+            .unwrap();
         timeout(
             Duration::from_secs(10),
             after.engine.flow030().supervisors.wait(&id.system_start_id),
@@ -973,7 +1189,7 @@ mod waits {
         after.shutdown(&[]).await.unwrap();
         after.close().await.unwrap();
         let replay = crate::persistence::replay_verify030::verify_path030(
-            &data.join("engine.sqlite"),
+            &temp.path().join("data/engine.sqlite"),
             &id.system_start_id,
             &id.flow_invocation_id,
         )
