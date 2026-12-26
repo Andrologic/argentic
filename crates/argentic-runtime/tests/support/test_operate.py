@@ -251,6 +251,70 @@ class HostReadouts(unittest.TestCase):
                 prompt.assert_not_called()
         return out.getvalue(), [json.loads(line) for line in proxy.stdin.getvalue().splitlines()]
 
+    def item(self, name, timeout=None, **fields):
+        return {"startRequestId": name, "systemStartId": "r\u202e", "requestId": "id\x1b", "revision": "0",
+                "kind": "flowChoice", "openedAtMs": "123", "timeoutMs": timeout, "paused": False, **fields}
+
+    def test_inbox_restarts_before_printing_and_follows_an_entirely_withheld_page(self):
+        first = {"offset": 64, "cursor": "old"}
+        new = {"offset": 64, "cursor": "new"}
+        more = {"offset": 128, "cursor": "next"}
+        stale = {"result": {"requests": [self.item("PRIVATE")], "nextPage": first, "unavailableRequests": 1}}
+        conflict = {"error": {"code": "CONFLICT", "pointer": "continuation", "message": "PRIVATE"}}
+        hidden = {"result": {"requests": [], "nextPage": new, "unavailableRequests": 64}}
+        later = self.item("plan", "1e3", openedAtMs="60000", kind="plan", plan="PRIVATE")
+        untimed = self.item("question", kind="question", question="PRIVATE")
+        middle = {"result": {"requests": [untimed, later], "nextPage": more}}
+        early = self.item("démo\n", "60e3", paused=True, title="PRIVATE", flowJson="PRIVATE")
+        action = self.item("action", "61234.0", kind="actionApproval", actionJson="PRIVATE")
+        last = {"result": {"requests": [action, early], "nextPage": None, "unavailableRequests": 2}}
+        out, calls = self.invoke("inbox", stale, conflict, hidden, middle, last)
+        self.assertEqual(calls, [{"op": "inbox"}, {"op": "inbox", "continuation": first}, {"op": "inbox"},
+                                 {"op": "inbox", "continuation": new}, {"op": "inbox", "continuation": more}])
+        rows = out.splitlines()
+        self.assertEqual(rows[0], 'Démarrage "démo\\n" · systemStartId "r\\u202e" · demande "id\\u001b" · révision "0"'
+                                   ' · Choix du workflow · exécution en pause · échéance 1970-01-01 00:01:00.123 UTC')
+        self.assertIn("Plan · échéance 1970-01-01 00:01:01.000 UTC", rows[1])
+        self.assertIn("Autorisation d’action · échéance 1970-01-01 00:01:01.357 UTC", rows[2])
+        self.assertIn("Question MCP · sans échéance", rows[3])
+        self.assertIn("Décisions indisponibles 66", out)
+        self.assertIn("review", out)
+        self.assertIn("--all-requests", out)
+        for value in ("PRIVATE", "expirée", "dépassée"):
+            self.assertNotIn(value, out)
+
+    def test_inbox_orders_exact_deadlines_even_when_the_clock_cannot_display_them(self):
+        requests = [self.item("one", "9007199254740992"), self.item("two", "9007199254740993"),
+                    self.item("three", "1e4400"), self.item("four", "1e10000000000000000000000"),
+                    self.item("five", "10e9999999999999999999999", openedAtMs="124"),
+                    self.item("six", "1.1e10000000000000000000000"), self.item("seven")]
+        out, calls = self.invoke("inbox", {"result": {"requests": requests[::-1], "nextPage": None}})
+        self.assertEqual(calls, [{"op": "inbox"}])
+        lines = [line.partition(" · ")[0] for line in out.splitlines() if line.startswith("Démarrage ")]
+        self.assertEqual(lines, ['Démarrage "' + request["startRequestId"] + '"' for request in requests])
+        self.assertEqual(out.count("hors plage"), 4)
+        self.assertNotIn("--all-requests", out)
+        self.assertLess(len(out), 2000)
+
+    def test_inbox_stops_after_three_conflicts_or_one_stalled_cursor_without_printing(self):
+        cursor = {"offset": 64, "cursor": "same"}
+        first = {"requests": [self.item("never shown")], "nextPage": cursor}
+        for replies, message in [
+            ([first, client.PageChanged()] * 3, "Relancez inbox"),
+            ([first, first], "curseur"),
+            ([dict(first, nextPage=dict(cursor, offset=0))], "curseur"),
+        ]:
+            call = Mock(side_effect=replies)
+            with self.subTest(message=message), redirect_stdout(io.StringIO()) as out:
+                with self.assertRaisesRegex(RuntimeError, message):
+                    client.show_inbox(call)
+                self.assertEqual(call.call_count, len(replies))
+                self.assertEqual(out.getvalue(), "")
+        empty = {"requests": [], "nextPage": None}
+        self.assertEqual(self.invoke("inbox", {"result": empty})[0], "Aucune décision ouverte.\n")
+        withheld = dict(empty, unavailableRequests=1)
+        self.assertEqual(self.invoke("inbox", {"result": withheld})[0], "Décisions indisponibles 1\n")
+
     def test_runs_follows_withheld_pages_and_only_prints_public_identifiers_and_warnings(self):
         first = {"runs": [], "nextPage": "PRIVATE", "unavailableRuns": 100}
         run = {"requestId": "démo\n\x1b", "receipt": {"identity": dict(QUERY, systemStartId="r\u202e")},
@@ -291,7 +355,7 @@ class HostReadouts(unittest.TestCase):
         self.assertEqual(commands, [{"op": "capacity"}])
 
     def test_host_read_errors_do_not_print_private_diagnostics(self):
-        for action in ("runs", "capacity"):
+        for action in ("runs", "capacity", "inbox"):
             with self.subTest(action=action):
                 with self.assertRaisesRegex(RuntimeError, "STORAGE") as error:
                     self.invoke(action, {"error": {"code": "STORAGE", "message": "PRIVATE"}})
@@ -299,6 +363,7 @@ class HostReadouts(unittest.TestCase):
 
     def test_only_host_reads_omit_the_key_and_they_reject_options_for_individual_runs(self):
         for args in [["status"], ["start", "--no-entry"], ["runs", "demo"], ["capacity", "demo"],
+                     ["inbox", "demo"], ["inbox", "--all-requests"], ["inbox", "--operation-id", "id"],
                      ["runs", "--operation-id", "id"], ["capacity", "--activation-id", "id"],
                      ["runs", "--no-entry"], ["capacity", "--agent", "a"], ["runs", "--all-requests"]]:
             with self.subTest(args=args), patch("sys.argv", ["operate.py", "--data", "data", *args]):

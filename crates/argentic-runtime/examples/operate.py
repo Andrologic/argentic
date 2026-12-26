@@ -5,7 +5,7 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import MAX_EMAX, Decimal, InvalidOperation, localcontext
 import json
 import re
 import subprocess
@@ -180,7 +180,11 @@ def connection(args):
                 error = reply.get("error", {})
                 if op == "lookupRun" and error.get("code") == "INVALID_COMMAND":
                     return lookup_from_inventory(call, fields["requestId"])
-                if op in ("runs", "capacity"):
+                if (op in ("inspect", "humans", "inbox") and "continuation" in fields
+                        and error.get("code") == "CONFLICT"
+                        and error.get("pointer") == "continuation"):
+                    raise PageChanged("La liste a changé pendant sa lecture.")
+                if op in ("runs", "capacity", "inbox"):
                     code = error.get("code", "consultation interrompue")
                     raise RuntimeError(f"Lecture de {op} impossible ({display(code)}).")
                 if op == "lookupDelivery":
@@ -190,10 +194,6 @@ def connection(args):
                     raise RuntimeError(preparation_error(error))
                 if op == "verify" and error.get("code") == "REPLAY_BUSY":
                     raise ReplayBusy(display(reply))
-                if (op in ("inspect", "humans") and "continuation" in fields
-                        and error.get("code") == "CONFLICT"
-                        and error.get("pointer") == "continuation"):
-                    raise PageChanged(display(reply))
                 raise RuntimeError(display(reply))
             return reply["result"]
 
@@ -255,21 +255,43 @@ def deadline(milliseconds):
     return instant.strftime("%Y-%m-%d %H:%M:%S") + f".{milliseconds % 1000:03d} UTC"
 
 
+def decision_expiry(value):
+    """Clé de tri exacte et échéance lisible, sans développer les grands exposants."""
+    if value.get("timeoutMs") is None:
+        return (2,), "sans échéance"
+    raw = str(value["timeoutMs"])
+    opened = int(value["openedAtMs"])
+    outside = "hors plage d’affichage"
+    # L’ouverture (u64) tient dans les 20 derniers chiffres. Comparer la
+    # longueur, le préfixe sans ses zéros finaux, puis ces 20 chiffres.
+    mantissa, _, exponent = raw.lower().partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    try:
+        with localcontext() as context:
+            context.prec = len(raw) + 21
+            context.Emax = MAX_EMAX
+            zeros = Decimal(exponent or "0") - len(fraction)
+            if zeros >= 20:
+                # L’exposant lui-même peut dépasser la capacité d’un entier machine.
+                digits = (whole + fraction).lstrip("0")
+                if digits:
+                    return (0, len(digits) + zeros, digits.rstrip("0"), opened), outside
+            delay = Decimal(raw)
+            if delay.is_finite() and delay >= 0 and delay == delay.to_integral_value():
+                digits = format(delay + opened, ".0f")
+                key = (0, len(digits), digits[:-20].rstrip("0"), int(digits[-20:]))
+                return key, deadline(int(digits)) if delay < 2**64 else outside
+    except InvalidOperation:
+        pass
+    return (1,), outside
+
+
 def show_expiry(flow):
     clock = flow.get("clock") or {}
     if clock.get("kind") == "available":
         value = clock["value"]
         if value.get("timeoutMs") is not None:
-            # AgSDL conserve l’écriture exacte du nombre, par exemple 60e3.
-            # Borner avant int() pour ne jamais développer un exposant géant.
-            expiry = "hors plage d’affichage"
-            try:
-                delay = Decimal(value["timeoutMs"])
-                if (delay.is_finite() and 0 <= delay < 2**64
-                        and delay == delay.to_integral_value()):
-                    expiry = deadline(int(value["openedAtMs"]) + int(delay))
-            except InvalidOperation:
-                pass
+            _, expiry = decision_expiry(value)
             print("Échéance de la décision", expiry, flush=True)
 
 
@@ -471,10 +493,59 @@ def read_snapshot(call, query, page=None):
 
 def request_label(content):
     kind = content.get("kind")
-    if kind == "flowChoice":
-        return display(content.get("title", "Choix du workflow"))
-    return {"plan": "Plan", "actionApproval": "Autorisation d’action",
+    if kind == "flowChoice" and "title" in content:
+        return display(content["title"])
+    return {"flowChoice": "Choix du workflow", "plan": "Plan", "actionApproval": "Autorisation d’action",
             "question": "Question MCP"}.get(kind, "Demande non reconnue")
+
+
+def read_inbox(call):
+    for _ in range(3):
+        requests = []
+        unavailable = offset = 0
+        page = call("inbox")
+        try:
+            while True:
+                requests.extend(page["requests"])
+                unavailable += page.get("unavailableRequests", 0)
+                cursor = page["nextPage"]
+                if cursor is None:
+                    return requests, unavailable
+                # Le décalage inclut les demandes écartées par l’hôte.
+                if (not isinstance(cursor, dict) or type(cursor.get("offset")) is not int
+                        or cursor["offset"] <= offset or not isinstance(cursor.get("cursor"), str)
+                        or not cursor["cursor"]):
+                    raise RuntimeError("Le curseur des décisions n’avance plus.")
+                offset = cursor["offset"]
+                page = call("inbox", continuation=cursor)
+        except PageChanged:
+            continue
+    raise RuntimeError("Les décisions changent encore. Relancez inbox.")
+
+
+def show_inbox(call):
+    requests, unavailable = read_inbox(call)
+    rows = []
+    for request in requests:
+        order, expiry = decision_expiry(request)
+        fields = ["Démarrage " + display(request["startRequestId"]),
+                  "systemStartId " + display(request["systemStartId"]),
+                  "demande " + display(request["requestId"]), "révision " + display(request["revision"]),
+                  request_label({"kind": request["kind"]})]
+        if request["paused"]:
+            fields.append("exécution en pause")
+        fields.append("échéance " + expiry if request["timeoutMs"] is not None else expiry)
+        rows.append((order, " · ".join(fields)))
+    for _, line in sorted(rows, key=lambda row: row[0]):
+        print(line)
+    if unavailable:
+        print("Décisions indisponibles", unavailable)
+    elif not rows:
+        print("Aucune décision ouverte.")
+    if rows:
+        print("Pour examiner une décision, utilisez review avec la clé de démarrage.")
+        if any(request["kind"] != "flowChoice" for request in requests):
+            print("Pour les plans, les actions et les questions, ajoutez --all-requests.")
 
 
 def decision_outcome(state):
@@ -865,17 +936,18 @@ def show_activation(call, query, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    host_reads = {"runs": show_runs, "capacity": show_capacity}
+    host_reads = {"runs": show_runs, "capacity": show_capacity, "inbox": show_inbox}
     controls = ("pause", "resume", "stop")
     details = ("session", "response")
     parser.add_argument("action", choices=[*host_reads, "start", "status", "watch", "review", *controls,
                                           "deliver", "delivery", "sessions", *details, "usage"],
-                        help="runs liste les démarrages enregistrés et capacity indique la capacité de l’hôte. "
+                        help="runs liste les démarrages, capacity indique la capacité de l’hôte "
+                        "et inbox réunit les décisions ouvertes. "
                         "deliver dépose un message. delivery consulte sa remise sans renvoi. "
                         "sessions liste les activations et les remises, "
                         "session détaille un travail, "
                         "response lit son résultat accepté et usage récapitule la consommation")
-    parser.add_argument("request", nargs="?", help="clé de démarrage obligatoire sauf pour runs et capacity")
+    parser.add_argument("request", nargs="?", help="clé de démarrage obligatoire sauf pour runs, capacity et inbox")
     parser.add_argument("--data", required=True, help="répertoire du serveur local")
     parser.add_argument("--host", default="argentic-host", help="chemin du binaire")
     parser.add_argument("--all-requests", action="store_true",
@@ -901,7 +973,7 @@ def main():
     args = parser.parse_intermixed_args()
     if args.action in host_reads:
         if args.request is not None:
-            parser.error("runs et capacity s’utilisent sans clé de démarrage")
+            parser.error("runs, capacity et inbox s’utilisent sans clé de démarrage")
     elif args.request is None:
         parser.error("Indiquez la clé de démarrage pour cette commande.")
     if args.all_requests and args.action != "review":

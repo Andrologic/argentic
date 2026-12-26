@@ -78,13 +78,14 @@ utilisez la commande suivante.
 printf '%s\n' '{"op":"quit","approved":[]}' | "$PWD/target/debug/argentic-host" --connect --data "$data"
 ```
 
-## Retrouver les exécutions et consulter la capacité
+## Retrouver les exécutions, les décisions et la capacité
 
 Après une déconnexion, réutilisez le même répertoire de données.
-Ces deux commandes consultent l’hôte sans clé de démarrage.
+Ces commandes consultent l’hôte sans clé de démarrage.
 
 ```sh
 client runs
+client inbox
 client capacity
 ```
 
@@ -94,6 +95,19 @@ Utilisez `status` pour connaître le verdict du workflow, y compris si
 `runs` signale une interruption enregistrée ou un arrêt en quarantaine.
 Les enregistrements indisponibles sont comptés séparément. Si des
 démarrages ont eu lieu pendant la lecture, relancez `runs`.
+
+`inbox` réunit les décisions ouvertes de toutes les exécutions sans
+afficher leur contenu ni envoyer de réponse. Le client les trie par
+échéance croissante, même quand la date dépasse la plage d’affichage
+en UTC. Les demandes sans délai viennent en dernier. Une pause laisse
+courir le délai. Seul l’hôte confirme l’expiration.
+
+Les demandes indisponibles sont comptées à part. Si la liste change
+pendant la lecture, le client recommence, dans la limite de trois essais.
+
+Pour examiner les choix d’une exécution, utilisez `client review essai-1`
+avec la clé indiquée par `inbox`. Ajoutez `--all-requests` pour examiner
+aussi [les plans, les actions et les questions](#examiner-les-demandes-dun-agent).
 
 `capacity` indique les places disponibles à cet instant et signale
 si l’hôte est en cours d’arrêt. La ligne « Global » donne les réservations
