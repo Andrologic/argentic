@@ -9,7 +9,7 @@ async fn verify(host: &mut Process, scope: &Value) -> Value {
     report
 }
 
-async fn settled_report(host: &mut Process, scope: &Value) -> Value {
+pub(super) async fn settled_report(host: &mut Process, scope: &Value) -> Value {
     timeout(Duration::from_secs(10), async {
         loop {
             let report = verify(host, scope).await;

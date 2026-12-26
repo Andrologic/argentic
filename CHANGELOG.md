@@ -15,6 +15,10 @@
   changes, identifies the branch before a decision and shows withdrawn
   requests. It supports explicit pause, resume and Stop operations. Operators
   can list sessions, read accepted responses and inspect usage from the terminal.
+- A quorum that stops other branches cancels their outstanding invitations.
+  Their deadlines cannot interrupt a later decision, including across restart.
+  Concurrent submissions retain their receipts. The operator can select a
+  single request from `inbox` using `review KEY --decision-id ID`.
 - A graphless run can be stopped before its first message, including during
   a pause or host shutdown. The host can still replay earlier graphless
   plans and retires their idle, never-started runs as interrupted.
@@ -46,6 +50,9 @@
   It distinguishes admission from confirmed steering and queue fallback.
   The optional `session.steerFailure` includes late failures after Stop.
   `activeRuns` lists the runs affected by shutdown.
+  `inbox` lists open decisions across runs without their contents. The
+  operator client reads every page and orders decisions by deadline.
+  A missing work clock now withholds only the affected request.
   Use `capabilities` and `session` for current and captured adapter profiles.
   The stdio `response` command now also reads verified Codex results. Update
   exhaustive matches of `Command`, `Operation` and `CommandResult`.

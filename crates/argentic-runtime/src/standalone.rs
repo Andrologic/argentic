@@ -94,6 +94,8 @@ mod limits;
 pub use limits::{DeliveryBacklogLimits, HostCapacity, HostLimits};
 mod inventory;
 pub use inventory::{RunInventoryEntry, RunInventoryPage, RunRecord};
+mod inbox;
+pub use inbox::{DecisionKind, InboxContinuation, InboxPage, PendingDecision};
 mod delivery;
 pub use delivery::{DeliveryLookup, DeliveryStatus};
 mod observation;

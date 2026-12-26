@@ -252,6 +252,7 @@ receipt IDs, revisions and cursors as opaque.
 | `lookup_run` | Original Start request ID | `Option<RunInventoryEntry>` |
 | `lookup_delivery` | Run projection query and original delivery ID | `DeliveryLookup` with an optional `DeliveryStatus` |
 | `projection`, `humans` | Run query or human scope, with the corresponding optional continuation | `RuntimeProjectionPage030` or `HumanPage030` |
+| `inbox_page` | Optional borrowed `InboxContinuation` | `InboxPage` with open decision metadata across runs |
 | `verify` | Borrowed projection query | Replay status and first area of disagreement in one database snapshot |
 | `submit_person`, `control_run`, `deliver`, `stop` | `HumanSubmission`, `OperatorRequest`, `DeliveryRequest030` or `EngineStopRequest` | `HumanSubmissionReceipt`, `FlowReceipt030`, `DeliveryReceipt030` or `PublicStopState`, respectively |
 | `resolve_stop` | `StopResolution` referencing the original request from a previous host | Durable operator attestation |
@@ -1600,6 +1601,7 @@ Invalid commands leave the process available for another one.
 {"op":"runs","page":{"afterRequestId":"CURSOR"}}
 {"op":"lookupRun","requestId":"start-1"}
 {"op":"activeRuns"}
+{"op":"inbox"}
 ```
 
 Use a fresh `requestId` for each new Start and a fresh `entry.deliveryId`
@@ -1649,6 +1651,47 @@ checks the current inventory again under its admission locks. If new work
 requires consent it returns `SHUTDOWN_ACTIVITY_CHANGED`. Refresh the list
 and review the new runs before retrying. After successful shutdown,
 `activeRuns` returns an empty list and `runs` still shows the history.
+
+`inbox` reads pending decisions across live runs in one transaction. Each
+entry identifies a Start by `startRequestId` and `systemStartId`, followed by
+the human `requestId`, its `revision`, the `kind` of interaction and the run's
+`paused` flag. The page omits messages, choices, plans, questions and answers.
+The host removes a submitted answer from the inbox before clock arbitration.
+Use `humans` on the selected run to read the full request, check its current
+state and present it to the person. The inbox never claims an invitation.
+
+```json
+{"result":{"requests":[{"startRequestId":"start-1","systemStartId":"run-1","requestId":"decision-1","revision":"0","kind":"flowChoice","openedAtMs":"1798234800000","timeoutMs":"60e3","paused":true}],"nextPage":null}}
+```
+
+The four kinds are `flowChoice`, `plan`, `actionApproval` and `question`.
+`openedAtMs` is a decimal UTC timestamp in milliseconds. `timeoutMs` is
+the exact duration as JSON number text, or null when there is no deadline.
+Pausing a run leaves its human deadlines running. Only the host clock
+determines expiration.
+
+A page covers at most 64 candidate requests ordered by run ID and request ID.
+`unavailableRequests`, when present, counts withheld records on that page.
+The host checks the original clock opening, work associations and authored
+answer limit before offering an agent decision. A damaged deadline withholds
+only that request. An action or question being withdrawn can temporarily
+appear unavailable until the clock confirms its disposition.
+Pass the entire `nextPage` as `continuation` until it is null, including after
+an empty page. On `CONFLICT` at `continuation`, discard the partial list and
+start again. A new decision, a submission, a change to the observed requests,
+a pause or a change of owner can invalidate the cursor. A clock tick alone
+leaves it usable. The [operator client](../../docs/revue-orchestree.md#retrouver-les-exécutions-les-décisions-et-la-capacité)
+sorts the complete list by deadline. Use `review KEY --decision-id ID` to
+review one invitation, then return to the shell.
+
+A join with `remaining: "stop"` can close individual branches while the
+rest of the run stays live. Their outstanding requests leave the inbox
+and appear as `cancelled` in `humans`. Two answers may receive distinct
+receipts before a quorum closes a branch. Both keys still identify their
+original submissions. Only a consumed decision can advance its branch.
+An elapsed deadline on an already stopped approval never publishes a
+second result. Recovery checks the matching physical stop before allowing
+the other branches to continue.
 
 Retain the returned `receipt.identity.systemStartId` and the returned `source`.
 Replace `SYSTEM` and `SOURCE_OBJECT` below with those actual values. Never invent

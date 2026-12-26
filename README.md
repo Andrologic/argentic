@@ -34,7 +34,10 @@ ont les droits de l’opérateur. Réservez ce répertoire privé à l’hôte.
 
 Le [client Python](docs/revue-orchestree.md#piloter-une-exécution) permet de
 consulter l’état avec `status`, de suivre le travail avec `watch` et de
-répondre aux demandes avec `review`. Utilisez `sessions` pour retrouver une
+répondre aux demandes avec `review`. Pour plusieurs exécutions, utilisez
+[`runs`, `inbox` et `capacity`](docs/revue-orchestree.md#retrouver-les-exécutions-les-décisions-et-la-capacité)
+pour retrouver un démarrage, repérer la prochaine échéance humaine et
+voir les places disponibles. Utilisez `sessions` pour retrouver une
 activation, `session` pour l’examiner, `response` pour lire sa réponse acceptée
 et `usage` pour consulter les compteurs. Le client propose aussi des
 commandes explicites de pause, de reprise et d’arrêt.

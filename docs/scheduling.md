@@ -119,6 +119,10 @@ continuent elles aussi de s’appliquer.
 
 ## Lire la capacité
 
+Dans le [client de pilotage](revue-orchestree.md#retrouver-les-exécutions-les-décisions-et-la-capacité),
+`client capacity` affiche les places disponibles et les files d’attente.
+`client inbox` rassemble séparément les décisions qui attendent une personne.
+
 Envoyez cette commande JSON à l’hôte en cours d’exécution.
 
 ```jsonl

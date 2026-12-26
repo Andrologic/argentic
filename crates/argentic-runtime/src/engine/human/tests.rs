@@ -510,6 +510,41 @@ async fn native_approval_arbitrary_choice_comment_and_timeout_late_answer() {
 }
 
 #[tokio::test]
+async fn answering_an_action_rechecks_its_authored_deadline_before_reserving() {
+    let f = fixture("agent", None, Some(60_000)).await;
+    let work = f.broker.admit_agent(&f.host, &f.attempt).await.unwrap();
+    pump(&f).await;
+    let request = f
+        .broker
+        .open(&f.host, &work, "ask", json!({"title":"Act"}))
+        .await
+        .unwrap();
+    pump(&f).await;
+    let set_limit = async |limit: &str| {
+        sqlx::query("UPDATE engine_flow030_human_requests SET deadline_json=json_set(deadline_json,'$.timeoutMs',?) WHERE request_id=?")
+            .bind(limit).bind(&request).execute(&f.broker.pool).await.unwrap();
+    };
+    let submit = || {
+        f.broker.submit(
+            &f.host,
+            submission(&f, &request, "0", yes()),
+            HumanOrigin030::Person,
+        )
+    };
+    set_limit("500").await;
+    assert_eq!(submit().await.unwrap_err().code, "CORRELATION");
+    let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_human_submissions")
+        .fetch_one(&f.broker.pool)
+        .await
+        .unwrap();
+    assert_eq!(retained, 0);
+    set_limit("60000").await;
+    submit().await.unwrap();
+    pump(&f).await;
+    assert!(f.broker.resolution_ready(&request).await.unwrap());
+}
+
+#[tokio::test]
 async fn native_intermediate_deadline_and_plan_resolution_precede_terminal() {
     for kind in ["ask", "plan", "question"] {
         let f = fixture("agent", Some(60000), Some(600000)).await;

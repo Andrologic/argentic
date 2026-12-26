@@ -1306,8 +1306,8 @@ async fn native_timeline(
                             clock.advance_to(end)?;
                             break;
                         }
-                        for request in human.pending_resolutions().await? {
-                            if human.request_kind(&request).await? != "approval" {
+                        for (request, kind) in human.pending_resolutions().await? {
+                            if kind != "approval" {
                                 let decision = human.take_resolution(host, &request).await?;
                                 if decision.kind() == "plan" {
                                     let work = decision.resolution()["workActions"][0]["workId"]

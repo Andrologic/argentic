@@ -819,9 +819,10 @@ impl HumanBroker030 {
         let state: FlowState030 = serde_json::from_str(&raw_state)?;
         let kind: &str = row.try_get("kind")?;
         if kind != "approval" {
+            let deadline = argentic_core::durable_json::value(row.try_get("deadline_json")?)?;
             require(
-                tickets::matches_open(&row, kind, &work_ids)?,
-                "Human request opening differs",
+                tickets::open_clocks(&row, kind, &work_ids, &deadline)?.is_some(),
+                "Human request opening or deadline differs",
             )?;
         }
         require(
@@ -1007,10 +1008,6 @@ impl HumanBroker030 {
         Ok(sqlx::query_scalar("SELECT resolution_json IS NOT NULL FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? AND request_id=?")
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(request).fetch_one(&self.pool).await?)
     }
-    pub(crate) async fn request_kind(&self, request: &str) -> Result<String> {
-        Ok(sqlx::query_scalar("SELECT kind FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? AND request_id=?")
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(request).fetch_one(&self.pool).await?)
-    }
     #[cfg(test)]
     pub(crate) async fn oldest_open(&self, work: &OwnedHumanWork030) -> Result<Option<String>> {
         let rows = sqlx::query("SELECT request_id,work_ids_json FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? AND resolution_json IS NULL ORDER BY rowid")
@@ -1036,6 +1033,16 @@ impl HumanBroker030 {
         host: &HostState,
         request_id: &str,
     ) -> Result<ResolvedHumanDecision030> {
+        self.take_pending_resolution(host, request_id)
+            .await?
+            .ok_or_else(|| failure("STALE_REFERENCE", "approval", "Stopped approval visit"))
+    }
+
+    pub(crate) async fn take_pending_resolution(
+        &self,
+        host: &HostState,
+        request_id: &str,
+    ) -> Result<Option<ResolvedHumanDecision030>> {
         self.read_resolution(host, request_id, true).await
     }
 
@@ -1046,7 +1053,9 @@ impl HumanBroker030 {
         host: &HostState,
         request_id: &str,
     ) -> Result<ResolvedHumanDecision030> {
-        self.read_resolution(host, request_id, false).await
+        self.read_resolution(host, request_id, false)
+            .await?
+            .ok_or_else(|| failure("CORRELATION", "approval", "Action resolution absent"))
     }
 
     async fn read_resolution(
@@ -1054,7 +1063,7 @@ impl HumanBroker030 {
         host: &HostState,
         request_id: &str,
         reserve: bool,
-    ) -> Result<ResolvedHumanDecision030> {
+    ) -> Result<Option<ResolvedHumanDecision030>> {
         let lease = host.start_lease().await?;
         let _gate = host
             .run_admission_lock(&self.identity.system_start_id)
@@ -1064,12 +1073,10 @@ impl HumanBroker030 {
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         self.guard(&mut tx, &lease).await?;
         let row = self.request_row(&mut tx, request_id).await?;
+        let kind: String = row.try_get("kind")?;
+        let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
         if !reserve {
-            require(
-                row.try_get::<&str, _>("kind")? == "ask",
-                "Expected action request",
-            )?;
-            let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
+            require(kind == "ask", "Expected action request")?;
             if let [id] = work_ids.as_slice() {
                 if self.operator_held(&mut tx, id).await? {
                     return Err(failure(
@@ -1085,14 +1092,35 @@ impl HumanBroker030 {
             raw.is_some() && row.try_get::<&str, _>("delivery")? == "pending",
             "Resolution absent or already reserved; inspect instead of replay",
         )?;
+        // A previous decision in this same batch can have satisfied a
+        // quorum. StopWork owns the waiting task from that point, even
+        // before the supervisor joins it. Keep the clock's resolution as
+        // evidence but never reserve it or publish a second terminal event.
+        if kind == "approval" {
+            let [work] = work_ids.as_slice() else {
+                return Err(failure("CORRELATION", "approval", "Invalid approval work"));
+            };
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs r, json_each(r.state_json,'$.activations') a
+                 WHERE r.system_id=? AND r.invocation_id=? AND a.value ->> '$.id'=?
+                   AND a.value ->> '$.stopEffectId' IS NOT NULL AND a.value ->> '$.result' IS NULL)",
+            )
+            .bind(&self.identity.system_start_id)
+            .bind(&self.identity.flow_invocation_id)
+            .bind(work)
+            .fetch_one(&mut *tx).await? {
+                tx.commit().await?;
+                return Ok(None);
+            }
+        }
         validation::validate_stored(self, &mut tx, request_id).await?;
         let decision = ResolvedHumanDecision030 {
             identity: self.identity.clone(),
             owner: self.owner.clone(),
             generation: self.generation.clone(),
             request_id: request_id.into(),
-            work_ids: serde_json::from_str(row.try_get("work_ids_json")?)?,
-            kind: row.try_get("kind")?,
+            work_ids,
+            kind,
             payload: argentic_core::durable_json::value(row.try_get("payload_json")?)?,
             resolution: argentic_core::durable_json::value(raw.as_deref().unwrap())?,
         };
@@ -1100,7 +1128,7 @@ impl HumanBroker030 {
             self.reserve_resolution(&mut tx, request_id).await?;
         }
         tx.commit().await?;
-        Ok(decision)
+        Ok(Some(decision))
     }
 
     async fn reserve_resolution(&self, db: &mut SqliteConnection, request_id: &str) -> Result<()> {

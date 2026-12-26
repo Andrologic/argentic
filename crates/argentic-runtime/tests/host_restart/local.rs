@@ -31,7 +31,7 @@ fn server(root: &Path) -> Command {
     command
 }
 
-async fn listen(root: &Path) -> Child {
+pub(super) async fn listen(root: &Path) -> Child {
     let mut child = server(root).spawn().unwrap();
     timeout(Duration::from_secs(30), async {
         loop {
@@ -51,7 +51,7 @@ async fn listen(root: &Path) -> Child {
     child
 }
 
-async fn attach(root: &Path) -> Process {
+pub(super) async fn attach(root: &Path) -> Process {
     let mut child = Command::new(env!("CARGO_BIN_EXE_argentic-host"))
         .args(["--connect", "--data"])
         .arg(root.join("data"))
@@ -69,7 +69,7 @@ async fn attach(root: &Path) -> Process {
     process
 }
 
-async fn clean_exit(child: &mut Child) {
+pub(super) async fn clean_exit(child: &mut Child) {
     let status = timeout(Duration::from_secs(12), child.wait())
         .await
         .unwrap()
@@ -354,6 +354,56 @@ async fn example_operator_controls_are_explicit_and_retry_only_the_same_input() 
     );
     observer.result(json!({"op":"quit","approved":[]})).await;
     clean_exit(&mut host).await;
+}
+
+#[tokio::test]
+async fn example_operator_answers_only_the_selected_inbox_decision() {
+    let temp = fixture_for_contract(
+        "agsdl-0.7.0",
+        json!({
+            "entry":"gate","steps":{
+                "gate":{"type":"approval","title":"Gate","next":{"yes":["left","right"]}},
+                "left":{"type":"approval","title":"Quartz","next":{"yes":[]}},
+                "right":{"type":"approval","title":"Ambre","next":{"yes":[]}}
+            }
+        }),
+    );
+    let root = temp.path();
+    let mut server = listen(root).await;
+    let mut host = attach(root).await;
+    let (identity, scope) = start(&mut host).await;
+    let gate = host.approval(&scope, None).await;
+    host.result(answer(&scope, &gate, "gate")).await;
+    let first = host.approval(&scope, None).await;
+    let second = host.approval(&scope, Some(&first["id"])).await;
+    let id = |request: &Value| request["id"].as_str().unwrap().to_owned();
+    let first_id = id(&first);
+    let second_id = id(&second);
+
+    let inbox = operator_client(root, &["inbox"], "", true).await;
+    assert!(inbox.contains(&first_id) && inbox.contains(&second_id));
+    assert!(!inbox.contains("Quartz") && !inbox.contains("Ambre"));
+    let review = ["review", "start-approval-run", "--decision-id", &second_id];
+    let receipt = operator_client(root, &review, "yes\nLu\n", true).await;
+    assert!(receipt.contains(second["content"]["title"].as_str().unwrap()));
+    assert!(receipt.contains(&second_id) && receipt.contains("Réponse déposée"));
+    assert!(!receipt.contains(&first_id));
+    assert!(!receipt.contains(first["content"]["title"].as_str().unwrap()));
+    // A stale target must never redirect a previously typed choice to
+    // the other open branch, even if it accepts the same input.
+    let stale = operator_client(root, &review, "yes\nLu\n", false).await;
+    assert!(!stale.contains(&first_id));
+    let inbox = host.result(json!({"op":"inbox"})).await;
+    assert_eq!(inbox["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["requests"][0]["requestId"], first_id);
+    host.result(answer(&scope, &first, "remaining")).await;
+    assert_eq!(verdict(&mut host, &scope, &identity).await, "succeeded");
+    assert_eq!(
+        verification::settled_report(&mut host, &scope).await["status"],
+        "consistent"
+    );
+    host.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut server).await;
 }
 
 #[tokio::test]

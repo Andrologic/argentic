@@ -122,12 +122,15 @@ impl RuntimeClock030 for HumanClockRuntime030 {
                 let _operation = broker.operation.lock().await;
                 // Timers are wake hints. Journal only actual deadlines.
                 broker.observe_deadlines(&host).await?;
-                for request in broker.pending_resolutions().await? {
+                for (request, kind) in broker.pending_resolutions().await? {
                     // Protocol questions are consumed by their native transport.
-                    if broker.request_kind(&request).await? != "approval" {
+                    if kind != "approval" {
                         continue;
                     }
-                    let decision = broker.take_resolution(&host, &request).await?;
+                    let Some(decision) = broker.take_pending_resolution(&host, &request).await?
+                    else {
+                        continue;
+                    };
                     broker
                         .finish_approval(&host, &self.tasks, &decision)
                         .await?;

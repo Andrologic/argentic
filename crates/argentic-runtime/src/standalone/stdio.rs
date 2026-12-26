@@ -1,7 +1,7 @@
 use super::{
     ActivationSession, ArgenticResponse, ArgenticSessionCheckpoint, ChangeCursor, ChangePage,
-    DeliveryLookup, HostCapacity, ReplayReport, RunInventoryEntry, RunInventoryPage, RunRecord,
-    SessionCapabilities, UsageContinuation, UsageReport,
+    DeliveryLookup, HostCapacity, InboxContinuation, InboxPage, ReplayReport, RunInventoryEntry,
+    RunInventoryPage, RunRecord, SessionCapabilities, UsageContinuation, UsageReport,
 };
 use crate::{
     api::{
@@ -65,6 +65,11 @@ pub enum Command {
     },
     /// List this host's runs that require shutdown consent.
     ActiveRuns {},
+    /// Read pending human decisions across all runs without their content.
+    Inbox {
+        /// Previous page's nextPage. Start over on CONFLICT.
+        continuation: Option<InboxContinuation>,
+    },
     /// Read a page of a retained run projection.
     Inspect {
         /// Captured run identity.
@@ -192,6 +197,7 @@ impl Command {
             Self::Runs { .. } => (Operation::Runs, None, None, None),
             Self::LookupRun { request_id } => (Operation::LookupRun, None, Some(request_id), None),
             Self::ActiveRuns {} => (Operation::ActiveRuns, None, None, None),
+            Self::Inbox { .. } => (Operation::Inbox, None, None, None),
             Self::Inspect { query, .. } => {
                 (Operation::Inspect, Some(&query.system_start_id), None, None)
             }
@@ -289,6 +295,8 @@ pub enum Operation {
     LookupRun,
     /// List the runs requiring shutdown consent.
     ActiveRuns,
+    /// Read pending decisions across runs.
+    Inbox,
     /// Read a page of a retained run projection.
     Inspect,
     /// Compare the retained journals for a run.
@@ -447,6 +455,7 @@ fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
                 Preflight,
                 Runs,
                 ActiveRuns,
+                Inbox,
                 Capacity,
                 Capabilities,
                 Shutdown,
@@ -559,6 +568,8 @@ pub enum CommandResult {
     RunsPage(RunInventoryPage),
     /// Active run IDs observed when preparing to retire this host.
     ActiveRuns(ActiveRunsResult),
+    /// Pending decision metadata across runs.
+    Inbox(InboxPage),
     /// Retained runtime state.
     Inspect(RuntimeProjectionPage030),
     /// Full replay comparison for the selected run.
@@ -725,8 +736,10 @@ mod tests {
             json!({"result":{"receipt":"answer-1","extra":true}}),
             json!({"result":{"receipt":"answer-1","runs":[]}}),
             json!({"result":{"runs":[],"nextPage":null,"extra":true}}),
+            json!({"result":{"requests":[],"nextPage":null,"answer":"private"}}),
             json!({"result":{"systemStartIds":["run-1"],"extra":true}}),
             json!({"interrupted":{"op":"activeRuns","outcome":"uncertain","systemStartId":"sys"}}),
+            json!({"interrupted":{"op":"inbox","outcome":"uncertain","systemStartId":"sys"}}),
             json!({"interrupted":{"op":"lookupRun","outcome":"uncertain"}}),
             json!({"result":{"kind":"confirmed","requestId":"stop-1","extra":true}}),
             json!({"result":{"drained":false}}),

@@ -131,6 +131,43 @@ fn terminal_approval_ack(state: &FlowState030, request: &Request) -> Result<()> 
     )
 }
 
+// The clock may expire (or have already arbitrated an answer for) an
+// approval stopped by a quorum. Only an exact, joined StopWork can
+// explain the absence of a terminal result without fencing the whole run.
+fn joined_approval_stop(state: &FlowState030, request: &Request) -> bool {
+    let [id] = request.works.as_slice() else {
+        return false;
+    };
+    let Some(a) = state.activations.iter().find(|a| &a.id == id) else {
+        return false;
+    };
+    let (Some(start), Some(stop)) = (&a.start_effect_id, &a.stop_effect_id) else {
+        return false;
+    };
+    let key = format!("approval-stop:{stop}");
+    let Some(record) = state.events.get(&key) else {
+        return false;
+    };
+    let Ok(ReadEvent(event)) = serde_json::from_str(&record.event_json) else {
+        return false;
+    };
+    !a.physical
+        && a.phase == "done"
+        && a.result.is_none()
+        && a.agent.is_none()
+        && a.instance_id.is_none()
+        && event.identity == state.identity
+        && event.event_id == key
+        && !state
+            .events
+            .contains_key(&format!("human:{}:terminal", request.id))
+        && matches!(event.kind, FlowEventKind030::PhysicalEnded {
+            work, stop_effect_id: Some(effect), evidence
+        } if work.activation_id == *id && work.start_effect_id == *start
+            && work.agent_instance_id.is_none() && effect == *stop && evidence.descendants_joined
+            && evidence.native_receipt_id == format!("flow030:{}:{start}", state.identity.system_start_id))
+}
+
 fn undelivered_ticket(
     kind: &str,
     event: &Value,
@@ -185,9 +222,13 @@ pub(super) async fn verify(
     )
     .fetch_one(&mut *db)
     .await?;
+    // Both Start and StopWork own a native task. Only Start admits a
+    // clock. A quorum can join several losing branches before a restart.
     let admitted = sqlx::query_scalar::<_, String>(
-        "SELECT effect_id FROM engine_flow030_handoffs
-         WHERE system_id=? AND invocation_id=? AND receipt_json ->> '$.kind'='nativeOwnedHandoff030'",
+        "SELECT h.effect_id FROM engine_flow030_handoffs h
+         JOIN engine_flow030_outbox e USING(system_id,invocation_id,effect_id)
+         WHERE h.system_id=? AND h.invocation_id=? AND h.receipt_json ->> '$.kind'='nativeOwnedHandoff030'
+           AND e.effect_json ->> '$.kind.kind'='start'",
     )
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)
@@ -1133,6 +1174,10 @@ pub(super) async fn verify(
             let delivery: &str = row.try_get("delivery")?;
             let pending_approval =
                 delivery == "pending" && !r.acknowledged && openings.contains_key(&r.id);
+            let stopped_approval = r.kind == "approval"
+                && delivery == "pending"
+                && !r.acknowledged
+                && joined_approval_stop(state, r);
             let fenced_before_delivery = (stop.is_some() || interrupted)
                 && !r.acknowledged
                 && matches!(delivery, "pending" | "reserved");
@@ -1189,6 +1234,7 @@ pub(super) async fn verify(
                                 || abandoned_questions.contains(&r.id)))
                         || fenced_before_delivery
                         || pending_approval
+                        || stopped_approval
                         || terminal_before_ack
                         || call_failed_before_ack),
                 "Resolution/readback differs",
@@ -1253,7 +1299,8 @@ pub(super) async fn verify(
                 };
                 require(
                     serde_json::to_value(&a.result)? == expected
-                        || ((fenced_before_delivery || pending_approval) && a.result.is_none()),
+                        || ((fenced_before_delivery || pending_approval || stopped_approval)
+                            && a.result.is_none()),
                     "Approval terminal differs",
                 )?;
             } else if resolution["expired"] == true {

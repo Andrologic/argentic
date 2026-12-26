@@ -86,51 +86,7 @@ impl Host {
 
     async fn run_inventory(&self, selection: Inventory<'_>) -> Result<RunInventoryPage> {
         let mut tx = self.pool.begin().await?;
-        // Unary + removes the column affinity without converting the key.
-        // This lets SQLite seek the json_extract expression index for each
-        // row, including when many displaced keys predate the upgrade.
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT s.request_id,s.system_id,s.invocation_id,s.snapshot_id,s.capture_epoch,
-                s.receipt_json, r.source_json, s.request_json -> '$.source' AS requested_source,
-                e.delivery_id, initial.receipt_json AS enter_receipt,
-                (l.request_id=s.request_id
-                 AND l.delivery_id IS e.delivery_id
-                 AND json_extract(s.request_json,'$.profile')='macro-agsdl-030-v1'
-                 AND json_type(s.request_json,'$.requestId')='text'
-                 AND json_extract(s.request_json,'$.requestId')=s.request_id
-                 AND NOT EXISTS(SELECT 1 FROM engine_start030_requests d
-                     WHERE json_extract(d.request_json,'$.requestId') IS NOT d.request_id
-                       AND json_extract(d.request_json,'$.requestId')=+s.request_id)
-                 AND (CASE WHEN e.delivery_id IS NULL
-                     THEN initial.event_id IS NULL AND coalesce(json_type(s.request_json,'$.entry'),'null')='null'
-                     ELSE json_type(s.request_json,'$.entry.deliveryId')='text'
-                          AND json_extract(s.request_json,'$.entry.deliveryId')=e.delivery_id
-                          AND json_type(s.request_json,'$.entry.messageJson')='text'
-                          AND json_extract(s.request_json,'$.entry.messageJson')=
-                              json_extract(initial.event_json,'$.kind.Enter.message_json')
-                          AND json_extract(initial.event_json,'$.identity.systemStartId')=s.system_id
-                          AND json_extract(initial.event_json,'$.identity.flowInvocationId')=s.invocation_id
-                          AND json_extract(initial.event_json,'$.identity.snapshotId')=s.snapshot_id
-                          AND json_extract(initial.event_json,'$.identity.epoch')=s.capture_epoch
-                          AND json_extract(initial.event_json,'$.eventId')=initial.event_id
-                          AND json_extract(initial.event_json,'$.expectedRevision')='0'
-                          AND NOT EXISTS(
-                              SELECT 1 FROM json_each(initial.receipt_json,'$.effectIds') id
-                              WHERE NOT EXISTS(
-                                  SELECT 1 FROM engine_flow030_outbox o
-                                  WHERE o.system_id=s.system_id AND o.invocation_id=s.invocation_id
-                                    AND o.effect_id=id.value AND o.event_id=initial.event_id)) END)
-                ) AS linked,
-                EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=s.system_id) AS interrupted,
-                EXISTS(SELECT 1 FROM engine_stop_quarantine q WHERE q.system_id=s.system_id) AS quarantined
-             FROM engine_start030_requests s
-             LEFT JOIN engine_start_request_links l USING(system_id)
-             LEFT JOIN engine_start030_entries e USING(system_id)
-             LEFT JOIN engine_flow030_runs r ON r.system_id=s.system_id AND r.invocation_id=s.invocation_id
-                 AND r.snapshot_id=s.snapshot_id AND r.epoch=s.capture_epoch
-             LEFT JOIN engine_flow030_events initial ON initial.system_id=s.system_id
-                 AND initial.invocation_id=s.invocation_id AND initial.event_id='start:enter'",
-        );
+        let mut query = inventory_query();
         match selection {
             Inventory::All | Inventory::Page(None) => {}
             Inventory::Page(Some(after)) => {
@@ -173,6 +129,69 @@ impl Host {
             next_page,
         })
     }
+}
+
+// The inbox must use the same verified Start key as runs and lookupRun,
+// without switching connections between the index and the request proofs.
+pub(super) async fn system_on(
+    db: &mut sqlx::SqliteConnection,
+    system: &str,
+) -> Result<Option<RunInventoryEntry>> {
+    let row = inventory_query()
+        .push(" WHERE s.system_id = ")
+        .push_bind(system)
+        .build()
+        .fetch_optional(db)
+        .await?;
+    Ok(row.as_ref().and_then(inventory_entry))
+}
+
+fn inventory_query() -> sqlx::QueryBuilder<sqlx::Sqlite> {
+    // Unary + removes the column affinity without converting the key.
+    // This lets SQLite seek the json_extract expression index for each
+    // row, including when many displaced keys predate the upgrade.
+    sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT s.request_id,s.system_id,s.invocation_id,s.snapshot_id,s.capture_epoch,
+            s.receipt_json, r.source_json, s.request_json -> '$.source' AS requested_source,
+            e.delivery_id, initial.receipt_json AS enter_receipt,
+            (l.request_id=s.request_id
+             AND l.delivery_id IS e.delivery_id
+             AND json_extract(s.request_json,'$.profile')='macro-agsdl-030-v1'
+             AND json_type(s.request_json,'$.requestId')='text'
+             AND json_extract(s.request_json,'$.requestId')=s.request_id
+             AND NOT EXISTS(SELECT 1 FROM engine_start030_requests d
+                 WHERE json_extract(d.request_json,'$.requestId') IS NOT d.request_id
+                   AND json_extract(d.request_json,'$.requestId')=+s.request_id)
+             AND (CASE WHEN e.delivery_id IS NULL
+                 THEN initial.event_id IS NULL AND coalesce(json_type(s.request_json,'$.entry'),'null')='null'
+                 ELSE json_type(s.request_json,'$.entry.deliveryId')='text'
+                      AND json_extract(s.request_json,'$.entry.deliveryId')=e.delivery_id
+                      AND json_type(s.request_json,'$.entry.messageJson')='text'
+                      AND json_extract(s.request_json,'$.entry.messageJson')=
+                          json_extract(initial.event_json,'$.kind.Enter.message_json')
+                      AND json_extract(initial.event_json,'$.identity.systemStartId')=s.system_id
+                      AND json_extract(initial.event_json,'$.identity.flowInvocationId')=s.invocation_id
+                      AND json_extract(initial.event_json,'$.identity.snapshotId')=s.snapshot_id
+                      AND json_extract(initial.event_json,'$.identity.epoch')=s.capture_epoch
+                      AND json_extract(initial.event_json,'$.eventId')=initial.event_id
+                      AND json_extract(initial.event_json,'$.expectedRevision')='0'
+                      AND NOT EXISTS(
+                          SELECT 1 FROM json_each(initial.receipt_json,'$.effectIds') id
+                          WHERE NOT EXISTS(
+                              SELECT 1 FROM engine_flow030_outbox o
+                              WHERE o.system_id=s.system_id AND o.invocation_id=s.invocation_id
+                                AND o.effect_id=id.value AND o.event_id=initial.event_id)) END)
+            ) AS linked,
+            EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=s.system_id) AS interrupted,
+            EXISTS(SELECT 1 FROM engine_stop_quarantine q WHERE q.system_id=s.system_id) AS quarantined
+         FROM engine_start030_requests s
+         LEFT JOIN engine_start_request_links l USING(system_id)
+         LEFT JOIN engine_start030_entries e USING(system_id)
+         LEFT JOIN engine_flow030_runs r ON r.system_id=s.system_id AND r.invocation_id=s.invocation_id
+             AND r.snapshot_id=s.snapshot_id AND r.epoch=s.capture_epoch
+         LEFT JOIN engine_flow030_events initial ON initial.system_id=s.system_id
+             AND initial.invocation_id=s.invocation_id AND initial.event_id='start:enter'",
+    )
 }
 
 // Decode only public fields. A malformed receipt cannot supply another run's

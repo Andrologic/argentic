@@ -1,6 +1,8 @@
 //! The request must still be bound to the immutable ticket that opened
 //! it, even when the owner exited before committing the clock output.
 use super::{HumanAnswer030, Result};
+use crate::persistence::human_clock_verify030::{ms, shorter_answer_limit};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{sqlite::SqliteRow, Row};
 
@@ -38,28 +40,85 @@ macro_rules! open_proof {
                 "e.ticket_json ->> '$.eventJson'",
                 "json_extract(e.ticket_json ->> '$.eventJson', '$.event.kind')='open'"
             ),
-            " END AS open_event"
+            " END AS open_event,
+            CASE WHEN r.kind<>'approval' THEN (
+                SELECT json_group_array(json_object(
+                    'snapshot',w.snapshot_json,'timeout',w.timeout_json,
+                    'answer',w.answer_timeout_json
+                ) ORDER BY ids.key)
+                FROM json_each(r.work_ids_json) ids
+                CROSS JOIN engine_flow030_clock_works w ON w.system_id=r.system_id
+                   AND w.invocation_id=r.invocation_id AND w.activation_id=ids.value
+                WHERE w.kind<>'approval'
+            ) END AS clock_works"
         )
     };
 }
 pub(super) use open_proof;
 
-pub(super) fn matches_open(row: &SqliteRow, kind: &str, works: &[String]) -> Result<bool> {
+#[derive(Deserialize)]
+pub(super) struct ClockWork {
+    pub snapshot: String,
+    pub timeout: Option<String>,
+    answer: Option<String>,
+}
+
+pub(super) fn opened_work(row: &SqliteRow, kind: &str) -> Result<Option<String>> {
     let Some(raw) = row.try_get::<Option<&str>, _>("open_event")? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let envelope = argentic_core::durable_json::value(raw)?;
+    let Ok(envelope) = argentic_core::durable_json::value(raw) else {
+        return Ok(None);
+    };
+    let opened = row.try_get::<&str, _>("opened_ms")?;
     let event = &envelope["event"];
+    if ms(opened).is_err()
+        || envelope["nowMs"] != opened
+        || event["requestId"] != row.try_get::<&str, _>("request_id")?
+        || event["requestKind"] != kind
+        || event["reviewer"] != "person"
+    {
+        return Ok(None);
+    }
+    Ok(match event["workIds"].as_array().map(Vec::as_slice) {
+        Some([Value::String(work)]) => Some(work.clone()),
+        _ => None,
+    })
+}
+
+/// Check the same opening, work associations and exact deadline before
+/// showing a request or accepting an answer. Missing evidence is local to
+/// this request. A failed SQL read must still fail the transaction.
+pub(super) fn open_clocks(
+    row: &SqliteRow,
+    kind: &str,
+    works: &[String],
+    deadline: &Value,
+) -> Result<Option<Vec<ClockWork>>> {
+    let Some(initial) = opened_work(row, kind)? else {
+        return Ok(None);
+    };
+    let Ok(clocks) = serde_json::from_str::<Vec<ClockWork>>(row.try_get("clock_works")?) else {
+        return Ok(None);
+    };
+    let Ok(timeout) = clocks.iter().try_fold(None, |prior, clock| {
+        shorter_answer_limit(prior, clock.answer.as_deref())
+    }) else {
+        return Ok(None);
+    };
+    let opened = row.try_get::<&str, _>("opened_ms")?;
+    // Historical numeric deadlines and the current string form both
+    // retain the authored limit, including integers larger than 2^53.
+    let expected_limit = match (timeout, &deadline["timeoutMs"]) {
+        (Some(limit), Value::Number(_)) => argentic_core::durable_json::value(limit)?,
+        _ => json!(timeout),
+    };
     // Only protocol questions can acquire associations after opening.
-    Ok(envelope["nowMs"] == row.try_get::<&str, _>("opened_ms")?
-        && event["requestId"] == row.try_get::<&str, _>("request_id")?
-        && event["requestKind"] == kind
-        && event["reviewer"] == "person"
-        && event["workIds"]
-            .as_array()
-            .is_some_and(|ids| ids.len() == 1 && ids[0].is_string())
+    let valid = *deadline == json!({"openedAtMs":opened, "timeoutMs":expected_limit})
         && !works.is_empty()
-        && (kind == "question" || event["workIds"] == json!(works)))
+        && works.len() == clocks.len()
+        && (kind == "question" || works == [initial]);
+    Ok(valid.then_some(clocks))
 }
 
 macro_rules! answer_proof {

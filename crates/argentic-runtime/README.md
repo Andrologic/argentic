@@ -109,6 +109,8 @@ authority or credentials. Each executable harness requires explicit operator opt
 
 For a complete example, follow the [operator guide](../../docs/revue-orchestree.md).
 Start a Unix server, detach a client and reconnect to a pending human decision.
+Use `runs` for the Start keys, `capacity` for admission limits and `inbox`
+to find pending decisions across runs without exposing their contents.
 The [provider-free example](examples/fixtures/deux-verifications.json)
 includes a five-second wait. The [client](examples/operate.py) can inspect,
 pause, resume and stop a run that supports these controls.

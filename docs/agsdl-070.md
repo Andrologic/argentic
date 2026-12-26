@@ -99,6 +99,15 @@ le réveil de la branche annulée. Avec `finish` ou `wait`, la branche peut
 terminer ses travaux internes. Avec `wait`, la jonction attend aussi cette
 fin avant de poursuivre.
 
+Quand le quorum entraîne l’arrêt d’une branche, ses demandes en attente
+quittent `inbox`. Une échéance franchie sur cette branche, y compris
+pendant une coupure, laisse les autres branches continuer. Si deux
+personnes ont répondu simultanément, les deux reçus peuvent être valides.
+Pour savoir quelle décision a pris effet, consultez `humans` et repérez
+le statut `consumed`. La demande de la branche arrêtée porte le statut
+`cancelled` si la réponse n’a pas été remise. Avant de reprendre, l’hôte
+vérifie la preuve d’arrêt du travail concerné.
+
 ## Interfaces du cœur
 
 - `flow::reduce_at`, `reduce_owned_at` et `reduce_owned_detached_at` reçoivent

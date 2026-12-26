@@ -145,7 +145,7 @@ async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i
         .execute(pool)
         .await
         .unwrap();
-    seed_humans_for_event(pool, system, invocation, "approvals", count).await;
+    seed_humans_for_event(pool, system, invocation, "approvals", count, 0).await;
 }
 
 async fn seed_humans_for_event(
@@ -154,6 +154,7 @@ async fn seed_humans_for_event(
     invocation: &str,
     event: &str,
     count: i64,
+    open: i64,
 ) {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("INSERT INTO engine_flow030_clock(system_id,invocation_id,owner_epoch,generation,observed_ms) VALUES(?,?,'owner','generation','1')")
@@ -163,7 +164,7 @@ async fn seed_humans_for_event(
     let identity = json!({"systemStartId":system,"flowInvocationId":invocation,
         "snapshotId":"snapshot","epoch":"epoch"});
     let message = json!({"text":"a".repeat(2048)});
-    for index in 0..count {
+    for index in 0..count + open {
         let visit = format!("activation-{index:04}");
         let effect = format!("start-{index:04}");
         let work = json!({"activationId":visit,"startEffectId":effect,"agentInstanceId":null});
@@ -207,7 +208,10 @@ async fn seed_humans_for_event(
             .await
             .unwrap();
 
-        // The last request is waiting for arbitration. The others have an
+        if index >= count {
+            continue;
+        }
+        // The last submission is waiting for arbitration. The others have an
         // accepted decision followed by a rejected submission from an old host.
         let submissions = if index + 1 == count {
             [("no", Some(false)), ("yes", None)]
@@ -254,9 +258,12 @@ async fn seed_humans_for_event(
                 let resolution = decision.to_string();
                 sqlx::query(
                     "UPDATE engine_flow030_human_requests
-                    SET revision='1',delivery='acknowledged',resolution_json=? WHERE request_id=?",
+                    SET revision='1',delivery='acknowledged',resolution_json=?
+                    WHERE system_id=? AND invocation_id=? AND request_id=?",
                 )
                 .bind(&resolution)
+                .bind(system)
+                .bind(invocation)
                 .bind(&id)
                 .execute(&mut *tx)
                 .await
@@ -451,6 +458,97 @@ async fn inventory_pages_advance_even_when_every_receipt_on_the_page_is_withheld
         host.lookup_run("run-0099").await.unwrap_err().code,
         "CORRELATION"
     );
+}
+
+#[tokio::test]
+async fn inbox_pages_bind_open_decisions_across_runs_without_tracking_clock_ticks() {
+    let f = Fixture::new(WAIT);
+    let host = f.open().await.unwrap();
+    let started = host.start("seed".into(), entry(), false).await.unwrap();
+    host.shutdown(std::slice::from_ref(
+        &started.receipt.identity.system_start_id,
+    ))
+    .await
+    .unwrap();
+    seed_inventory(&host.pool, &started.capture, 2).await;
+    // Two live snapshots with overlapping request IDs. The second has a
+    // resolved answer and a submission still awaiting arbitration.
+    for (system, submitted, open) in [("run-0000", 0, 7), ("run-0001", 2, 65)] {
+        let state = FlowState030::new(FlowIdentity030 {
+            system_start_id: system.into(),
+            flow_invocation_id: "flow".into(),
+            snapshot_id: "snapshot".into(),
+            epoch: "epoch".into(),
+        });
+        sqlx::query("UPDATE engine_flow030_runs SET state_json=? WHERE system_id=?")
+            .bind(serde_json::to_string(&state).unwrap())
+            .bind(system)
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO engine_flow030_owners VALUES(?,'flow','snapshot','epoch','owner','generation','live',?)")
+            .bind(system).bind("a".repeat(64)).execute(&host.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO engine_flow030_events VALUES(?,'flow','approvals','{}','{}',NULL)",
+        )
+        .bind(system)
+        .execute(&host.pool)
+        .await
+        .unwrap();
+        seed_humans_for_event(&host.pool, system, "flow", "approvals", submitted, open).await;
+    }
+
+    let first = host.inbox_page(None).await.unwrap();
+    assert_eq!(first.unavailable_requests, 0);
+    assert_eq!(first.requests.len(), 64);
+    assert_eq!(first.requests[6].start_request_id, "run-0000");
+    assert_eq!(first.requests[7].start_request_id, "run-0001");
+    assert_eq!(first.requests[7].request_id, approval_id(2));
+    let next = first.next_page.unwrap();
+    assert_eq!(next.offset, 64);
+    sqlx::query("UPDATE engine_flow030_clock SET observed_ms='9' WHERE system_id='run-0001'")
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    let rest = host.inbox_page(Some(&next)).await.unwrap();
+    assert_eq!(rest.requests.len(), 8);
+    assert_eq!(rest.requests[0].request_id, approval_id(59));
+    assert_eq!(rest.requests[7].request_id, approval_id(66));
+    assert!(rest.next_page.is_none());
+    let conflict = async |cursor: &InboxContinuation| {
+        let err = host.inbox_page(Some(cursor)).await.unwrap_err();
+        assert_eq!(err.code, "CONFLICT");
+        assert_eq!(err.pointer, "continuation");
+    };
+    conflict(&InboxContinuation {
+        offset: 63,
+        ..next.clone()
+    })
+    .await;
+    conflict(&InboxContinuation {
+        cursor: "other".into(),
+        ..next.clone()
+    })
+    .await;
+    sqlx::query("UPDATE engine_flow030_runs SET state_json=json_set(state_json,'$.paused',json('true')) WHERE system_id='run-0000'")
+        .execute(&host.pool).await.unwrap();
+    conflict(&next).await;
+    let after_pause = host.inbox_page(None).await.unwrap();
+    assert!(after_pause.requests[0].paused);
+    // Even a completely withheld page advances. The next eight invitations
+    // must not be hidden or confused with earlier, now unreadable messages.
+    sqlx::query("UPDATE engine_flow030_human_requests SET work_ids_json='[]'
+        WHERE resolution_json IS NULL AND (system_id='run-0000' OR (system_id='run-0001' AND request_id < ?))")
+        .bind(approval_id(59)).execute(&host.pool).await.unwrap();
+    conflict(after_pause.next_page.as_ref().unwrap()).await;
+    let withheld = host.inbox_page(None).await.unwrap();
+    assert!(withheld.requests.is_empty());
+    assert_eq!(withheld.unavailable_requests, 64);
+    let tail = host.inbox_page(withheld.next_page.as_ref()).await.unwrap();
+    assert_eq!(tail, rest);
+    sqlx::query("INSERT INTO engine_flow030_human_submissions VALUES('run-0001','flow','receipt',?,'10','person','{}',NULL)")
+        .bind(approval_id(66)).execute(&host.pool).await.unwrap();
+    conflict(withheld.next_page.as_ref().unwrap()).await;
 }
 
 #[tokio::test]
@@ -677,8 +775,8 @@ async fn human_pages_match_unpaged_approval_and_question_facts() {
         INSERT INTO engine_flow030_handoffs VALUES('run-0000','flow','work-start','owner','generation','{}');
         INSERT INTO engine_flow030_clock_works(
             system_id,invocation_id,activation_id,start_effect_id,owner_epoch,generation,
-            kind,work_json,admitted_ms,timeout_json,snapshot_json
-        ) VALUES('run-0000','flow','work','work-start','owner','generation','agent','{}','0','1e3',
+            kind,work_json,admitted_ms,timeout_json,answer_timeout_json,snapshot_json
+        ) VALUES('run-0000','flow','work','work-start','owner','generation','agent','{}','0','1e3','1000',
             '{"elapsedMachineMs":"250","openHumanRequests":["question"]}');
         INSERT INTO engine_flow030_human_requests(
             system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json,
@@ -895,6 +993,7 @@ async fn host_observation_report() {
         &identity.flow_invocation_id,
         "event-0001",
         1_024,
+        0,
     )
     .await;
 

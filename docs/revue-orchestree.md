@@ -104,6 +104,8 @@ courir le délai. Seul l’hôte confirme l’expiration.
 
 Les demandes indisponibles sont comptées à part. Si la liste change
 pendant la lecture, le client recommence, dans la limite de trois essais.
+Le retrait d’une autorisation en cours de pause peut brièvement la rendre
+indisponible. Une fois l’annulation confirmée, elle disparaît de la liste.
 
 Pour examiner une seule décision, remplacez `essai-1` par la clé affichée
 après « Démarrage » et `ID` par la valeur de « demande » sur la même ligne
@@ -123,6 +125,11 @@ Après le dépôt, le client quitte sans attendre le verdict. Vérifiez la
 suite avec `client status essai-1` ou `client watch essai-1`. Sans
 `--decision-id`, `review` continue de proposer les décisions au fil de
 l’exécution.
+
+Dans une [jonction à quorum](agsdl-070.md), deux réponses concurrentes
+peuvent obtenir chacune un reçu avant que le moteur arrête une branche.
+Le reçu confirme le dépôt. Consultez le statut de la demande pour savoir
+si le workflow a consommé la réponse ou annulé la demande.
 
 `capacity` indique les places disponibles à cet instant et signale
 si l’hôte est en cours d’arrêt. La ligne « Global » donne les réservations

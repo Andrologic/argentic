@@ -946,6 +946,33 @@
           "additionalProperties": false
         },
         {
+          "description": "Read pending human decisions across all runs without their content.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "continuation": {
+              "description": "Previous page's nextPage. Start over on CONFLICT.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InboxContinuation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "inbox"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "Read a page of a retained run projection.",
           "type": "object",
           "required": [
@@ -1493,6 +1520,14 @@
           ]
         },
         {
+          "description": "Pending decision metadata across runs.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/InboxPage"
+            }
+          ]
+        },
+        {
           "description": "Retained runtime state.",
           "allOf": [
             {
@@ -1867,6 +1902,39 @@
         }
       },
       "additionalProperties": false
+    },
+    "DecisionKind": {
+      "description": "Kind of interaction required from an operator.",
+      "oneOf": [
+        {
+          "description": "Select a declared outcome of a workflow approval.",
+          "type": "string",
+          "enum": [
+            "flowChoice"
+          ]
+        },
+        {
+          "description": "Accept or decline the plan proposed by an agent.",
+          "type": "string",
+          "enum": [
+            "plan"
+          ]
+        },
+        {
+          "description": "Authorize or refuse a specific agent action.",
+          "type": "string",
+          "enum": [
+            "actionApproval"
+          ]
+        },
+        {
+          "description": "Supply a requested answer through the agent's question broker.",
+          "type": "string",
+          "enum": [
+            "question"
+          ]
+        }
+      ]
     },
     "DeliveryLookup": {
       "description": "One committed snapshot. Absence of a receipt does not rule out an in-flight command committing later under the same key.",
@@ -2811,6 +2879,61 @@
       },
       "additionalProperties": false
     },
+    "InboxContinuation": {
+      "description": "Opaque continuation. Restart at page one on a CONFLICT.",
+      "type": "object",
+      "required": [
+        "cursor",
+        "offset"
+      ],
+      "properties": {
+        "cursor": {
+          "description": "Binds the position to the observed set of decisions.",
+          "type": "string"
+        },
+        "offset": {
+          "description": "Number of candidate records already inspected.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "InboxPage": {
+      "description": "A page covers up to 64 candidates, including withheld ones.",
+      "type": "object",
+      "required": [
+        "requests"
+      ],
+      "properties": {
+        "nextPage": {
+          "description": "Use the entire value even if this page contained no readable requests.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InboxContinuation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requests": {
+          "description": "Verified open decisions, ordered by run then by request ID.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PendingDecision"
+          }
+        },
+        "unavailableRequests": {
+          "description": "Number of candidates on this page whose evidence is unavailable.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
     "Instance030": {
       "oneOf": [
         {
@@ -2876,6 +2999,7 @@
                 "preflight",
                 "runs",
                 "activeRuns",
+                "inbox",
                 "capacity",
                 "capabilities",
                 "shutdown",
@@ -3205,6 +3329,13 @@
           ]
         },
         {
+          "description": "Read pending decisions across runs.",
+          "type": "string",
+          "enum": [
+            "inbox"
+          ]
+        },
+        {
           "description": "Read a page of a retained run projection.",
           "type": "string",
           "enum": [
@@ -3476,6 +3607,61 @@
           "additionalProperties": false
         }
       ]
+    },
+    "PendingDecision": {
+      "description": "One open decision. Re-read the scoped human request before presenting or answering it. A deadline alone cannot establish that an answer has expired.",
+      "type": "object",
+      "required": [
+        "kind",
+        "openedAtMs",
+        "paused",
+        "requestId",
+        "revision",
+        "startRequestId",
+        "systemStartId"
+      ],
+      "properties": {
+        "kind": {
+          "description": "Interaction category, without its content.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/DecisionKind"
+            }
+          ]
+        },
+        "openedAtMs": {
+          "description": "Exact time of opening in milliseconds since the Unix epoch.",
+          "type": "string"
+        },
+        "paused": {
+          "description": "A run pause defers progress and leaves the human clock running.",
+          "type": "boolean"
+        },
+        "requestId": {
+          "description": "Original human request identifier.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Human request revision, distinct from the flow revision.",
+          "type": "string"
+        },
+        "startRequestId": {
+          "description": "Idempotency key of the Start that owns this request.",
+          "type": "string"
+        },
+        "systemStartId": {
+          "description": "Unique run in this data directory.",
+          "type": "string"
+        },
+        "timeoutMs": {
+          "description": "Authored duration in milliseconds, preserving the original number.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "PreflightReport": {
       "description": "The standalone host's compile result with descriptive MCP qualification.",

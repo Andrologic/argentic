@@ -82,9 +82,24 @@ impl HumanRuntime030 {
 }
 
 impl HumanBroker030 {
-    pub(crate) async fn pending_resolutions(&self) -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar("SELECT request_id FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? AND resolution_json IS NOT NULL AND delivery='pending' ORDER BY rowid")
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).fetch_all(&self.pool).await?)
+    pub(crate) async fn pending_resolutions(&self) -> Result<Vec<(String, String)>> {
+        // A stopped branch retains its clock history. Do not retry its
+        // delivery on every subsequent tick. The reservation transaction
+        // still checks for a stop caused by an earlier item in this batch.
+        Ok(sqlx::query_as(
+            "SELECT request_id,kind FROM engine_flow030_human_requests
+             WHERE system_id=?1 AND invocation_id=?2 AND resolution_json IS NOT NULL AND delivery='pending'
+               AND (kind<>'approval' OR work_ids_json NOT IN (
+                 SELECT json_array(a.value ->> '$.id')
+                 FROM engine_flow030_runs r, json_each(r.state_json,'$.activations') a
+                 WHERE r.system_id=?1 AND r.invocation_id=?2 AND a.value ->> '$.stopEffectId' IS NOT NULL
+                   AND a.value ->> '$.result' IS NULL
+               )) ORDER BY rowid",
+        )
+        .bind(&self.identity.system_start_id)
+        .bind(&self.identity.flow_invocation_id)
+        .fetch_all(&self.pool)
+        .await?)
     }
     /// Approval has no provider. Join its owned waiting future before committing
     /// its terminal result; the retained resolution is the sole output source.

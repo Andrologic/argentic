@@ -22,5 +22,7 @@
 {"op":"usage","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}}
 {"op":"capacity"}
 {"op":"activeRuns"}
+{"op":"inbox"}
+{"continuation":{"cursor":"cursor","offset":64},"op":"inbox"}
 {"op":"verify","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}}
 {"checkpoint":{"activationId":"act","systemStartId":"sys"},"entry":{"deliveryId":"entry","messageJson":"{\"prompt\":\"text\",\"data\":9007199254740993123456789.0012300e+99}"},"op":"startFromCheckpoint","requestId":"next"}

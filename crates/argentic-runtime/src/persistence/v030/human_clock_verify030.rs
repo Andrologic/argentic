@@ -178,6 +178,28 @@ pub(crate) struct Submission {
     pub(crate) answer: HumanAnswer030,
     pub(crate) accepted: Option<bool>,
 }
+/// Questions can be shared by works with different limits. Retain the
+/// first spelling of a tie, as the clock does, without rounding exponents.
+pub(crate) fn shorter_answer_limit<'a>(
+    current: Option<&'a str>,
+    candidate: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    let Some(limit) = candidate else {
+        return Ok(current);
+    };
+    if let Some(prior) = current {
+        if compare_limits(limit, prior)? != Ordering::Less {
+            return Ok(current);
+        }
+    } else {
+        require(
+            counter::Limit::parse(limit).is_some(),
+            "Invalid authored answer limit",
+        )?;
+    }
+    Ok(Some(limit))
+}
+
 pub(crate) fn duration(request: &Request, works: &[Work]) -> Result<Option<String>> {
     if request.kind == "approval" {
         let work = works
@@ -186,24 +208,15 @@ pub(crate) fn duration(request: &Request, works: &[Work]) -> Result<Option<Strin
             .ok_or_else(|| failure("clock", "Approval work differs"))?;
         return Ok(work.timeout.clone());
     }
-    let mut shortest: Option<String> = None;
+    let mut shortest = None;
     for id in &request.works {
         let work = works
             .iter()
             .find(|w| &w.id == id && w.kind != "approval")
             .ok_or_else(|| failure("clock", "Unknown attributed native work"))?;
-        if let Some(limit) = &work.answer_timeout {
-            if shortest
-                .as_ref()
-                .map(|prior| compare_limits(limit, prior))
-                .transpose()?
-                .is_none_or(|o| o == Ordering::Less)
-            {
-                shortest = Some(limit.clone());
-            }
-        }
+        shortest = shorter_answer_limit(shortest, work.answer_timeout.as_deref())?;
     }
-    Ok(shortest)
+    Ok(shortest.map(str::to_owned))
 }
 fn due(request: &Request, now: u64, previous: u64) -> Result<Option<u64>> {
     let Some(duration) = &request.duration else {

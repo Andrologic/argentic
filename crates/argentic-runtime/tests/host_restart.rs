@@ -7,10 +7,14 @@ mod admission;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[path = "host_restart/codex_bindings.rs"]
 mod codex_bindings;
+#[path = "host_restart/inbox.rs"]
+mod inbox;
 #[path = "support/mock_chat.rs"]
 mod mock_chat;
 #[path = "host_restart/native_hold.rs"]
 mod native_hold;
+#[path = "host_restart/quorum.rs"]
+mod quorum;
 use argentic_runtime::persistence::{
     dto::EngineOwner, flow030::FlowIdentity030, replay_verify030::verify_path030,
 };

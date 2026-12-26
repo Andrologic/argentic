@@ -480,8 +480,9 @@ pub(crate) async fn restart_history_matches(
 #[derive(Clone, Copy)]
 struct RecoveryApprovals<'a> {
     paused: &'a BTreeSet<String>,
-    // Each entry is an authenticated inert Start. Only those visits may
-    // still have an unfinished opening or an undelivered answer.
+    // Each entry is an authenticated inert Start. Only these visits may
+    // finish an opening or deliver a retained answer. A stopped branch
+    // can retain an undelivered answer but never resumes its waiter.
     active: &'a BTreeMap<String, String>,
 }
 
@@ -1234,6 +1235,14 @@ async fn verify_physical_end(
                 )
             })?,
         )?;
+        let approval = work.agent_instance_id.is_none()
+            && state.activations.iter().any(|activation| {
+                activation.id == work.activation_id
+                    && activation.agent.is_none()
+                    && plan.steps.iter().any(|step| {
+                        step.r#type == "approval" && Some(&step.address) == activation.step.as_ref()
+                    })
+            });
         if event.event_id.starts_with("reopened-approval-stop:")
             || receipt["kind"] == "nativeReopenedApprovalStop030"
         {
@@ -1247,16 +1256,7 @@ async fn verify_physical_end(
                     &receipt["kind"],
                 ));
             }
-            let local_approval = argentic_core::uses_040_flow(&plan.versions.contract)
-                && work.agent_instance_id.is_none()
-                && state.activations.iter().any(|activation| {
-                    activation.id == work.activation_id
-                        && activation.agent.is_none()
-                        && plan.steps.iter().any(|step| {
-                            step.r#type == "approval"
-                                && Some(&step.address) == activation.step.as_ref()
-                        })
-                });
+            let local_approval = approval && argentic_core::uses_040_flow(&plan.versions.contract);
             equal("reopenedApproval.local", &true, &local_approval)?;
             equal("reopenedApproval.stopping", &true, &stopping)?;
             equal("reopenedApproval.startHandoff", &1, &handoff)?;
@@ -1282,6 +1282,21 @@ async fn verify_physical_end(
             .await
             .map_err(storage)?;
             equal("reopenedApproval.revokedStopped", &true, &revoked_stopped)?;
+        } else if approval && handoff == 1 && receipt["kind"] == "nativeOwnedHandoff030" {
+            // A quorum may stop a waiter that never receives an answer
+            // or expires. Verify the join independently of its clock state,
+            // including after the owner has been fenced.
+            equal(
+                "approvalStop.eventId",
+                &format!("approval-stop:{stop}"),
+                &event.event_id,
+            )?;
+            equal(
+                "approvalStop.nativeReceiptId",
+                &format!("flow030:{}:{}", id.system_start_id, work.start_effect_id),
+                &evidence.native_receipt_id,
+            )?;
+            equal("approvalStop.joined", &true, &evidence.descendants_joined)?;
         }
         if event.event_id.starts_with("reopened-call-stop:")
             || receipt["kind"] == "nativeReopenedCallStop030"
