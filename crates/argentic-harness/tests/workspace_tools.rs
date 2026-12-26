@@ -606,15 +606,27 @@ async fn in_root_symlinks_recheck_targets_and_reject_escapes_and_hardlinks() {
         root.join("absolute"),
     )
     .unwrap();
+    fs::write(root.join("src/alias-hidden.txt"), "alias marker").unwrap();
     let registry = Arc::new(registry(
         &root,
         Some(Preset::Workspace),
-        &[Rule {
+        &["src/restricted.txt", "dir-link/alias-hidden.txt"].map(|pattern| Rule {
             action: Action::Read,
-            pattern: Some("src/restricted.txt".into()),
+            pattern: Some(pattern.into()),
             effect: Effect::Deny,
-        }],
+        }),
     ));
+    let direct = call(&registry, "list", json!({"path":"src"}))
+        .await
+        .unwrap();
+    assert!(direct.contains("alias-hidden.txt"));
+    assert!(!direct.contains("restricted.txt"));
+    let alias = call(&registry, "list", json!({"path":"dir-link"}))
+        .await
+        .unwrap();
+    assert!(alias.contains("readme.txt"));
+    assert!(!alias.contains("alias-hidden.txt"));
+    assert!(!alias.contains("restricted.txt"));
     for name in ["relative", "absolute", "dir-link/readme.txt"] {
         let response = call(&registry, "read", json!({"path":name})).await.unwrap();
         assert!(response.contains("public marker"), "{name}");
