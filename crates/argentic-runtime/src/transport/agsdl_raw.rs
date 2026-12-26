@@ -1661,14 +1661,12 @@ impl Session {
                     stop.cancel();
                 }
                 let mut failure = None;
-                if let Some(mut listener) = http.listener.take() {
-                    if !matches!(
-                        tokio::time::timeout(Duration::from_secs(5), &mut listener).await,
-                        Ok(Ok(()))
-                    ) {
-                        listener.abort();
-                        let _ = listener.await;
-                        failure = Some(CallError::new("UNCERTAIN", "MCP listener did not close"));
+                if let Some(listener) = http.listener.take() {
+                    if let Err(reason) = join_session_task(listener).await {
+                        failure = Some(CallError::new(
+                            "UNCERTAIN",
+                            format!("MCP listener {reason}"),
+                        ));
                     }
                 }
                 // Session cleanup is independent of whether a tool stopped.
@@ -1692,7 +1690,7 @@ impl Session {
                 process,
                 stdin,
                 stdout,
-                mut stderr,
+                stderr,
                 policy_digest,
                 profile_digest,
                 ..
@@ -1709,29 +1707,46 @@ impl Session {
                     ))]
                     StdioProcess::Linux(process) => process.close().await,
                 };
-                let drained = tokio::time::timeout(Duration::from_secs(5), &mut stderr).await;
-                let streams_joined = matches!(drained, Ok(Ok(Ok(()))));
-                if !streams_joined {
-                    stderr.abort();
-                    let _ = stderr.await;
-                }
+                let drained = join_session_task(stderr)
+                    .await
+                    .and_then(|result| result.map_err(|_| "read failed"));
                 let evidence = PhysicalEvidence::Local {
                     policy_digest,
                     profile_digest,
                     leader_reaped: ended.is_ok(),
                     tree_termination_succeeded: ended.is_ok(),
-                    streams_joined,
+                    streams_joined: drained.is_ok(),
                 };
-                let failure = if ended.is_err() || !streams_joined {
+                let failure = if let Err(error) = ended {
                     Some(CallError::new(
                         "UNCERTAIN",
-                        "MCP local process cleanup was not attested",
+                        format!(
+                            "MCP local process cleanup was not attested ({})",
+                            crate::process::process_error_diagnostic(&error)
+                        ),
                     ))
                 } else {
-                    None
+                    drained
+                        .err()
+                        .map(|reason| CallError::new("UNCERTAIN", format!("MCP stderr {reason}")))
                 };
                 (evidence, failure)
             }
+        }
+    }
+}
+
+// A completed join consumes its result even on cancellation or failure.
+// Only a timed-out join still owns a task to abort and await.
+async fn join_session_task<T>(
+    mut task: tokio::task::JoinHandle<T>,
+) -> std::result::Result<T, &'static str> {
+    match tokio::time::timeout(Duration::from_secs(5), &mut task).await {
+        Ok(done) => done.map_err(|_| "task failed"),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            Err("task timed out")
         }
     }
 }
