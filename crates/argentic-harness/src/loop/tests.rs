@@ -9,6 +9,7 @@ use crate::{
 use super::*;
 
 mod long_mission;
+mod read_batches;
 mod read_conflicts;
 mod read_cycle;
 mod shell_output;
