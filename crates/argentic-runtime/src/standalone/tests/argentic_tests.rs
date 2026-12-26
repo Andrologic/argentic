@@ -861,6 +861,15 @@ async fn check_active_work_budget_fanout(limit: Option<NonZeroU32>) {
 
 #[tokio::test]
 async fn active_work_budget_steers_running_work_before_a_deferred_start() {
+    check_steer_before_deferred_start(false).await;
+}
+
+#[tokio::test]
+async fn harness_budget_steers_running_work_before_a_deferred_start() {
+    check_steer_before_deferred_start(true).await;
+}
+
+async fn check_steer_before_deferred_start(harness_limit: bool) {
     let mut server = Server::start().await;
     let mut doc = document();
     doc.as_object_mut().unwrap().remove("flow");
@@ -868,8 +877,16 @@ async fn active_work_budget_steers_running_work_before_a_deferred_start() {
     let host = open(&fixture, false)
         .await
         .with_argentic(server.config(None))
+        .unwrap();
+    let host = if harness_limit {
+        host.with_agent_limits(crate::host::AgentLimits {
+            harnesses: BTreeMap::from([("argentic".into(), NonZeroU32::MIN)]),
+            ..Default::default()
+        })
         .unwrap()
-        .with_max_active_work_per_run(NonZeroU32::MIN);
+    } else {
+        host.with_max_active_work_per_run(NonZeroU32::MIN)
+    };
     let run = host
         .start_with_harnesses("start".into(), None, &opt_in())
         .await
@@ -921,6 +938,7 @@ async fn active_work_budget_steers_running_work_before_a_deferred_start() {
     }
 
     let alpha = receive_signal(&mut server, alpha, "Alpha live signal", "Beta work").await;
+    assert_eq!(host.agent_capacity().harnesses["argentic"].waiting, 1);
     let pending: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM engine_flow030_outbox WHERE system_id=? AND status='pending'
          AND json_extract(effect_json,'$.kind.kind')='steer'

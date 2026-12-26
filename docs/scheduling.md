@@ -1,0 +1,112 @@
+# Réguler les admissions d’agents entre exécutions
+
+Les superviseurs qui partagent un même `HostContext` réservent les places
+d’agent dans une file commune. Par défaut, aucun plafond d’agent ne s’ajoute
+aux limites existantes. La configuration appartient à l’hôte. Un document
+AgSDL ne peut ni l’augmenter ni la désactiver.
+
+## Partager une capacité
+
+Passez le fichier JSON avec `argentic-host --limits limites.json`, en
+complément des options habituelles de démarrage. La commande
+`argentic-host --limits-schema` affiche le schéma accepté.
+
+Cet exemple autorise huit agents au total et trois agents Codex. Claude Code
+et OpenCode se partagent ici deux places. Une seule des deux peut servir au
+modèle `local/large` sur OpenCode.
+
+```json
+{
+  "agents": {
+    "global": 8,
+    "harnesses": { "codex": 3 },
+    "groups": {
+      "equipe": {
+        "limit": 2,
+        "harnesses": ["claude-code", "opencode"]
+      },
+      "calcul-local": {
+        "limit": 1,
+        "harnesses": ["opencode"],
+        "models": ["local/large"]
+      }
+    }
+  }
+}
+```
+
+En Rust, passez la politique complète à `Host::with_limits`. Pour configurer
+uniquement les agents, désérialisez l’objet intérieur `agents` en
+`argentic_runtime::host::AgentLimits` et appelez `Host::with_agent_limits`
+avant le premier démarrage. En cas de reprise, installez les limites dans
+la fonction de configuration de `Host::open_resuming`, avant le rattachement
+des superviseurs. Les clones du contexte partagent les mêmes compteurs.
+
+Chaque plafond est un entier strictement positif. Un plafond omis laisse
+ce niveau libre. Un groupe doit citer au moins un harnais. Les noms des
+harnais et des modèles correspondent exactement aux valeurs du plan figé
+au démarrage. Un filtre `models` vide ou absent couvre tous les modèles des
+harnais sélectionnés. Les limites s’appliquent simultanément à tous les
+groupes correspondants.
+
+Un nom de groupe est une étiquette locale qui figure dans les rapports.
+Choisissez un libellé public comme `equipe`. N’y placez jamais d’adresse
+de compte, de clé ni de jeton. L’hôte ne consulte aucun fournisseur pour
+déduire les comptes partagés. Deux processus qui utilisent le même compte
+disposent de files indépendantes.
+
+## Comprendre l’ordre de passage
+
+Une exécution garde un seul tour dans la file, quel que soit le nombre de
+branches ouvertes. À chaque tour, le superviseur prend le premier départ
+admissible dans l’ordre du journal. Un départ qui attend une place reste
+dans la file SQLite avec son identité et son instance d’origine. Un autre
+harnais disponible peut passer. Le superviseur conserve également les
+messages adressés à une instance dont le départ attend encore.
+
+Quand deux groupes se recouvrent, leurs places peuvent se libérer en
+alternance. Si le premier départ attend déjà les deux groupes, la file
+peut protéger temporairement la dernière place libérée dans l’un des
+groupes jusqu’à la libération de l’autre. Les travaux qui utilisent des
+ressources indépendantes continuent de progresser.
+
+Les appels, les approbations humaines, l’horloge et les commandes de
+contrôle ne consomment aucune place d’agent. Le plafond de travaux par
+exécution, lorsqu’il existe, reste commun aux agents, aux appels et aux
+approbations. Les limites de démarrages simultanés et d’exécutions actives
+continuent elles aussi de s’appliquer.
+
+## Lire la capacité
+
+Envoyez cette commande JSON à l’hôte en cours d’exécution.
+
+```jsonl
+{"op":"capacity"}
+```
+
+`Host::agent_capacity()` renvoie un instantané en mémoire. Le même rapport
+figure dans le champ `agents` de `Host::capacity()` et dans
+`result.agents` de la réponse JSON. Le niveau `global`
+couvre tous les agents. Les tables `harnesses`, `groups` et `runs`
+détaillent les compteurs par harnais, par groupe et par identifiant local
+d’exécution (`systemStartId`). Une exécution sans réservation ni attente
+disparaît du rapport.
+
+| Champ | Interprétation |
+|---|---|
+| `limit` | Plafond configuré ou `null`. Pour une exécution, ce plafond inclut aussi les appels et les approbations. |
+| `active` | Places réservées, y compris pendant la préparation, le travail physique et le nettoyage. |
+| `waiting` | Départs d’agents en attente observés au dernier passage de leur superviseur. |
+| `uncertain` | Part de `active` dont l’arrêt physique reste incertain. |
+
+Les compteurs de groupes peuvent se recouper. Utilisez `global` pour le
+total. La lecture ne garantit aucune place pour le prochain démarrage.
+Une attente AgSDL, un travail en pause avant admission ou une branche
+encore inaccessible ne constituent pas une demande de place.
+
+Un refus de préparation ou un arrêt avant admission restitue la réservation.
+Après admission, la réception du résultat ou de la commande Stop ne suffit
+pas. Le superviseur attend la fin physique et celle des nettoyages attachés.
+Une terminaison incertaine garde sa place pendant la vie du contexte.
+Les compteurs sont locaux au processus. Le redémarrage suit les règles
+de reprise et de quarantaine du journal durable.
