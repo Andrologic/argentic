@@ -5,6 +5,33 @@ use crate::engine::runtime::clock::{HostClockCompletion030, HostClockJob030, Hos
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
+async fn clock_progress_only_invalidates_the_decision_inventory_on_change() {
+    let f = fixture("agent", None, Some(10)).await;
+    let work = f.broker.admit_agent(&f.host, &f.attempt).await.unwrap();
+    pump(&f).await;
+    f.broker
+        .open(&f.host, &work, "ask", json!({"title":"Act"}))
+        .await
+        .unwrap();
+    pump(&f).await;
+    let revision = || async {
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM engine_human_observation")
+            .fetch_one(&f.broker.pool)
+            .await
+            .unwrap()
+    };
+    let before = revision().await;
+    f.clock.at(9);
+    f.broker.tick(&f.host).await.unwrap();
+    pump(&f).await;
+    assert_eq!(revision().await, before);
+    f.clock.at(10);
+    f.broker.tick(&f.host).await.unwrap();
+    assert_eq!(pump(&f).await["pendingResolutions"][0]["expired"], true);
+    assert!(revision().await > before);
+}
+
+#[tokio::test]
 async fn compact_clock_checkpoint_survives_cancellation_before_commit_and_after_commit() {
     let mut f = fixture("agent", None, Some(10)).await;
     let broker = Arc::get_mut(&mut f.broker).unwrap();

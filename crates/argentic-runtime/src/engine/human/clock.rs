@@ -478,9 +478,24 @@ impl HumanBroker030 {
             .as_array()
             .ok_or_else(|| failure("CORRELATION", "clock", "Missing request snapshots"))?
         {
-            sqlx::query("UPDATE engine_flow030_human_requests SET work_ids_json=?,deadline_json=? WHERE system_id=? AND invocation_id=? AND request_id=?")
-                .bind(request["workIds"].to_string()).bind(json!({"openedAtMs":request["openedAtMs"],"timeoutMs":request["answerTimeoutMs"]}).to_string())
-                .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(request["requestId"].as_str()).execute(&mut *db).await?;
+            // Every receipt repeats the pending requests. Rewriting an
+            // unchanged row would invalidate the cross-run decision cursor
+            // on a tick or the retirement of an unrelated parallel work.
+            sqlx::query(
+                "UPDATE engine_flow030_human_requests SET work_ids_json=?1,deadline_json=?2
+                 WHERE system_id=?3 AND invocation_id=?4 AND request_id=?5
+                   AND (work_ids_json IS NOT ?1 OR deadline_json IS NOT ?2)",
+            )
+            .bind(request["workIds"].to_string())
+            .bind(
+                json!({"openedAtMs":request["openedAtMs"],"timeoutMs":request["answerTimeoutMs"]})
+                    .to_string(),
+            )
+            .bind(&self.identity.system_start_id)
+            .bind(&self.identity.flow_invocation_id)
+            .bind(request["requestId"].as_str())
+            .execute(&mut *db)
+            .await?;
         }
         if event["event"]["kind"] == "retire" {
             sqlx::query("UPDATE engine_flow030_clock_works SET retired=1 WHERE system_id=? AND invocation_id=? AND activation_id=?")
