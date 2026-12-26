@@ -129,11 +129,37 @@ async fn example_operator_detaches_without_deciding_and_reads_the_final_choice_a
     assert_eq!(runs.as_array().unwrap().len(), 1);
     let scope = json!({"systemStartId":runs[0]["receipt"]["identity"]["systemStartId"],"source":runs[0]["source"]});
     let pending = observer.approval(&scope, None).await;
-    let (review, watch, second_watch) = tokio::join!(
+    let projection = observer.result(json!({"op":"inspect","query":scope})).await["scope"].clone();
+    let control = |action: &str| {
+        json!({"op":"controlRun","input":{"scope":projection,
+        "requestId":action,"action":{"kind":action}}})
+    };
+    observer.result(control("pauseRun")).await;
+    let resume = async {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let humans = observer.result(json!({"op":"humans","scope":scope})).await;
+                if humans["requests"][0]["status"] == "consumed" {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("A paused approval must still accept a decision");
+        let view = observer.result(json!({"op":"inspect","query":scope})).await;
+        assert_eq!(view["paused"], true);
+        assert!(view["verdict"].is_null());
+        observer.result(control("resumeRun")).await;
+    };
+    let (review, watch, second_watch, ()) = tokio::join!(
         operator("review", "yes\nApprouvé\n", true),
         operator("watch", "", true),
         operator("watch", "", true),
+        resume,
     );
+    assert!(review.contains("Exécution en pause"), "{review}");
+    assert!(review.contains("Échéance de la décision"), "{review}");
     for response in [review, watch, second_watch] {
         assert!(response.contains("→ \"yes\""), "{response}");
         assert!(response.contains("Verdict du workflow"), "{response}");

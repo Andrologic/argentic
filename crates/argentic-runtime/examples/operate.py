@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import json
 import subprocess
 import sys
@@ -95,9 +96,28 @@ def locate(call, args):
     return call("start", requestId=args.request, entry=entry)
 
 
+def deadline(milliseconds):
+    try:
+        instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=milliseconds)
+    except OverflowError:
+        return f"{milliseconds} ms depuis l’époque Unix"
+    return instant.strftime("%Y-%m-%d %H:%M:%S") + f".{milliseconds % 1000:03d} UTC"
+
+
+def show_expiry(flow):
+    clock = flow.get("clock") or {}
+    if clock.get("kind") == "available":
+        value = clock["value"]
+        if value.get("timeoutMs") is not None:
+            end = int(value["openedAtMs"]) + int(value["timeoutMs"])
+            print("Échéance de la décision", deadline(end), flush=True)
+
+
 def decision(request):
-    content = json.loads(request["flowJson"])["content"]
+    flow = json.loads(request["flowJson"])
+    content = flow["content"]
     print(display(content["title"]))
+    show_expiry(flow)
     if content.get("description"):
         print(display(content["description"]))
     if content.get("messageJson"):
@@ -153,6 +173,7 @@ def finish(call, query, page):
 def observe(call, query, interactive, seen):
     page = call("changes", query=query)
     previous = None
+    was_paused = False
     while True:
         snapshot = page["snapshot"]
         view, humans = snapshot["projection"], snapshot["humans"]
@@ -161,6 +182,14 @@ def observe(call, query, interactive, seen):
         if view["verdict"] is not None:
             finish(call, query, page)
             return None
+        paused = bool(view.get("paused"))
+        if paused != was_paused:
+            if paused:
+                print("Exécution en pause. Les décisions restent ouvertes jusqu’à leur échéance. "
+                      "La suite attend la commande resumeRun.", flush=True)
+            else:
+                print("Exécution reprise.", flush=True)
+            was_paused = paused
         active = []
         for item in view["items"]:
             if item["kind"] == "activation":
@@ -168,7 +197,7 @@ def observe(call, query, interactive, seen):
                 if work["phase"] != "done":
                     label = "/".join(work["step"] or []) or work["agent"] or "entrée"
                     if "waitDeadlineMs" in work:
-                        label += " → " + work["waitDeadlineMs"] + " ms UTC"
+                        label += " → " + deadline(int(work["waitDeadlineMs"]))
                     active.append(label + " (" + work["phase"] + ")")
         if active != previous:
             print("Étapes actives", display(active), flush=True)
@@ -176,12 +205,14 @@ def observe(call, query, interactive, seen):
         for request in humans["requests"]:
             if request["status"] != "open" or request["id"] in seen:
                 continue
-            content = json.loads(request["flowJson"] or "{}").get("content", {})
+            flow = json.loads(request["flowJson"] or "{}")
+            content = flow.get("content", {})
             if content.get("kind") != "flowChoice":
                 raise RuntimeError("Une demande requiert le client complet de l’opérateur.")
-            if interactive and not view["stopping"] and not view.get("paused"):
+            if interactive and not view["stopping"]:
                 return request
             print("Décision en attente", display(content["title"]), flush=True)
+            show_expiry(flow)
             if not interactive:
                 seen.add(request["id"])
         while True:

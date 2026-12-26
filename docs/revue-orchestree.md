@@ -126,6 +126,13 @@ par `subscribe` et renouvelle sa vue après une notification pertinente.
 Il libère la connexion pendant votre réflexion. Deux opérateurs qui répondent
 au même dossier restent soumis à sa révision et à l’arbitrage de l’hôte.
 
+Si l’opérateur a mis le workflow en pause, les décisions ouvertes restent
+accessibles avec `review`. Le client affiche leur échéance en UTC lorsque
+l’horloge est disponible. La pause ne repousse pas cette échéance. La
+réponse peut être enregistrée immédiatement. Seule une commande explicite
+[`resumeRun`](../crates/argentic-runtime/HOST.md#commands) permet au
+workflow de poursuivre son chemin. Le client de revue ne l’envoie jamais.
+
 L’hôte vérifie une seule exécution à la fois. Si plusieurs clients demandent
 un rejeu au même instant, chacun peut réessayer la lecture cinq fois, avec
 des pauses croissantes. Si le créneau reste occupé, le client signale que
