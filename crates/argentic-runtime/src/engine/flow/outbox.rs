@@ -20,7 +20,7 @@ use crate::persistence::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, Row, SqlitePool};
+use sqlx::{Connection, Row, SqlStr, Sqlite, SqlitePool, Transaction};
 use std::{collections::BTreeSet, future::Future, sync::Arc};
 use tokio::sync::OwnedMutexGuard;
 
@@ -113,7 +113,8 @@ impl DispatchLease030<'_> {
         ) {
             return Err(refused());
         }
-        self.handoff_inner(tasks, work, Handoff030::Host).await
+        self.handoff_inner(tasks, work, Handoff030::Host, None)
+            .await
     }
 
     /// Hold native admission through consumption and its durable acknowledgment.
@@ -400,6 +401,7 @@ impl DispatchLease030<'_> {
                 attempt: Box::new(attempt),
                 policy: Box::new(policy),
             },
+            None,
         )
         .await
     }
@@ -409,6 +411,7 @@ impl DispatchLease030<'_> {
         tasks: &crate::tasks::StreamTasks,
         work: F,
         handoff: Handoff030,
+        claim_tx: Option<ClaimTransaction>,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -445,15 +448,12 @@ impl DispatchLease030<'_> {
             owner: self.owner.clone(),
             lease: &self.lease,
         };
-        let mut db = self.pool.acquire().await.map_err(|_| uncertain())?;
-        sqlx::query("PRAGMA synchronous=FULL")
-            .execute(&mut *db)
-            .await
-            .map_err(|_| uncertain())?;
-        let mut tx = db
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|_| uncertain())?;
+        #[cfg(test)]
+        let atomic_claim = claim_tx.is_some();
+        let mut tx = match claim_tx {
+            Some(tx) => tx,
+            None => begin_claim(&self.pool).await.map_err(|_| uncertain())?,
+        };
         authority
             .owner(&mut tx, &self.effect.identity)
             .await
@@ -489,6 +489,10 @@ impl DispatchLease030<'_> {
             .operator_test_yield("effect.handoff.commit")
             .await;
         tx.commit().await.map_err(|_| uncertain())?;
+        #[cfg(test)]
+        if atomic_claim {
+            self.runtime.operator_test_yield("effect.claim.ack").await;
+        }
         #[cfg(test)]
         self.runtime.pause_after_handoff_commit(&self.effect).await;
         #[cfg(test)]
@@ -653,6 +657,70 @@ pub(crate) async fn claim_expected_stop_work<'a>(
     .await
 }
 
+type ClaimTransaction = Transaction<'static, Sqlite>;
+
+async fn begin_claim(pool: &SqlitePool) -> Result<ClaimTransaction> {
+    let mut db = pool.acquire().await?;
+    sqlx::query("PRAGMA synchronous=FULL")
+        .execute(&mut *db)
+        .await?;
+    Ok(Transaction::begin(db, Some(SqlStr::from_static("BEGIN IMMEDIATE"))).await?)
+}
+
+/// An approval has no external executor. Keep its exact claim, inert task
+/// registration, native receipt and clock origin in one commit. Before that
+/// commit a crash leaves a pending Start, afterwards it leaves a settled
+/// handoff. Never turn an existing uncertain effect back into a pending one.
+pub(crate) async fn handoff_approval(
+    host: &HostState,
+    pool: &SqlitePool,
+    tasks: &crate::tasks::StreamTasks,
+    effect: &FlowEffect030,
+    capacity: &DispatchCapacity030,
+) -> Result<Option<String>> {
+    let FlowEffectKind030::Start {
+        agent: None,
+        step: Some(address),
+        ..
+    } = &effect.kind
+    else {
+        return Err(refused());
+    };
+    let id = &effect.identity;
+    let Some((claim, mut tx)) = prepare_claim(
+        host.flow030(),
+        host,
+        pool,
+        id,
+        Some(&effect.id),
+        None,
+        capacity,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let approval: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs r, json_each(r.plan_json,'$.steps') s
+         WHERE r.system_id=? AND r.invocation_id=? AND r.plan_json ->> '$.versions.contract'=?
+           AND s.value ->> '$.type'='approval' AND s.value ->> '$.address'=?)",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(argentic_core::AGSDL_070)
+    .bind(serde_json::to_string(address)?)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !approval || claim.effect() != effect {
+        return Err(refused());
+    }
+    let request = claim.request_id();
+    claim
+        .handoff_inner(tasks, std::future::pending(), Handoff030::Host, Some(tx))
+        .await?;
+    Ok(Some(request))
+}
+
 async fn claim_selected<'a>(
     runtime: &'a FlowHost030,
     host: &HostState,
@@ -662,6 +730,35 @@ async fn claim_selected<'a>(
     expected_stop: Option<(&FlowEffect030, &FlowWorkAttempt030)>,
     capacity: &DispatchCapacity030,
 ) -> Result<Option<DispatchLease030<'a>>> {
+    let Some((claim, tx)) = prepare_claim(
+        runtime,
+        host,
+        pool,
+        id,
+        expected_effect_id,
+        expected_stop,
+        capacity,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    tx.commit().await.map_err(|_| uncertain())?;
+    #[cfg(test)]
+    runtime.operator_test_yield("effect.claim.ack").await;
+    claim.lease.ensure_live().map_err(|_| uncertain())?;
+    Ok(Some(claim))
+}
+
+async fn prepare_claim<'a>(
+    runtime: &'a FlowHost030,
+    host: &HostState,
+    pool: &SqlitePool,
+    id: &FlowIdentity030,
+    expected_effect_id: Option<&str>,
+    expected_stop: Option<(&FlowEffect030, &FlowWorkAttempt030)>,
+    capacity: &DispatchCapacity030,
+) -> Result<Option<(DispatchLease030<'a>, ClaimTransaction)>> {
     #[cfg(test)]
     runtime
         .operator_test_yield(if expected_stop.is_some() {
@@ -684,11 +781,7 @@ async fn claim_selected<'a>(
         lease: &lease,
         owner: owner.clone(),
     };
-    let mut db = pool.acquire().await?;
-    sqlx::query("PRAGMA synchronous=FULL")
-        .execute(&mut *db)
-        .await?;
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin_claim(pool).await?;
     authority.owner(&mut tx, id).await.map_err(store_error)?;
     let mut effects: Vec<String> = sqlx::query_scalar("SELECT effect_id FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? AND status='pending' ORDER BY rowid")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *tx).await?;
@@ -804,19 +897,18 @@ async fn claim_selected<'a>(
                 lease.ensure_live()?;
                 #[cfg(test)]
                 runtime.operator_test_yield("effect.claim.commit").await;
-                tx.commit().await.map_err(|_| uncertain())?;
-                #[cfg(test)]
-                runtime.operator_test_yield("effect.claim.ack").await;
-                lease.ensure_live().map_err(|_| uncertain())?;
-                return Ok(Some(DispatchLease030 {
-                    unadmitted,
-                    runtime,
-                    lease,
-                    _admission: admission,
-                    pool: pool.clone(),
-                    owner,
-                    effect,
-                }));
+                return Ok(Some((
+                    DispatchLease030 {
+                        unadmitted,
+                        runtime,
+                        lease,
+                        _admission: admission,
+                        pool: pool.clone(),
+                        owner,
+                        effect,
+                    },
+                    tx,
+                )));
             }
             Err(StoreError030::NotClaimable) => continue,
             Err(error) => return Err(store_error(error)),

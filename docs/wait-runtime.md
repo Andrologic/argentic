@@ -82,6 +82,12 @@ avec la transition enregistrée. Il ne consulte aucun fournisseur pour
 cette vérification. La même règle s’applique si la coupure survient juste
 après le réveil, avant la prise en charge du second élément.
 
+Pour les approbations AgSDL 0.7, une transaction unique enregistre la
+prise en charge, le reçu de remise et l’heure de départ du délai. En cas
+de coupure avant sa validation, la demande reste en file. Un ancien
+journal qui porte déjà le statut `uncertain` ne permet pas de reprendre
+cette opération.
+
 Une approbation peut être confiée au moteur juste avant la coupure, sans
 que sa demande ait été publiée. L’hôte peut encore inscrire cette demande
 lors du transfert de propriété si la remise et son horodatage sont intacts,
@@ -112,10 +118,11 @@ coupures pendant la préparation de la route, avant la livraison d’un
 élément en file et après un dépassement de `maxVisits` traité par
 `onError`. Ce profil ne revendique pas les deux extensions facultatives
 `resumeCall` et `resumeSession`. Le deuxième groupe vérifie les refus avant
-démarrage et la reprise avant publication d’une approbation parallèle.
-Le troisième tue et rouvre le processus
-réel avec une base privée temporaire. Ses tests de conversation utilisent
-un serveur de modèle simulé sur l’interface de bouclage locale.
+démarrage, la reprise des deux côtés de la remise d’une approbation
+parallèle et le refus d’une ancienne prise en charge incertaine.
+Le troisième arrête brutalement puis relance le processus réel avec une
+base privée temporaire. Ses tests de conversation utilisent un serveur de
+modèle simulé sur l’interface de bouclage locale.
 
 Le test de conversation partagée reprend le graphe
 [`wait-composition`](../crates/argentic-core/tests/fixtures/conformance-070/cases/wait-composition.json)

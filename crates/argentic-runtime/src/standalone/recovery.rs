@@ -571,6 +571,20 @@ mod waits {
 
     #[tokio::test]
     async fn restart_finishes_only_the_unpublished_parallel_approval_at_its_original_time() {
+        approval_crash("approval.admission", false).await;
+    }
+
+    #[tokio::test]
+    async fn crash_before_an_approval_handoff_rolls_back_the_claim() {
+        approval_crash("effect.handoff.commit", false).await;
+    }
+
+    #[tokio::test]
+    async fn an_already_uncertain_approval_is_never_reclaimed() {
+        approval_crash("effect.handoff.commit", true).await;
+    }
+
+    async fn approval_crash(point: &'static str, legacy_uncertain: bool) {
         use crate::persistence::{dto::EngineEntry, public030::HumanScope030};
         use crate::standalone::HumanSubmission;
         use std::time::Duration;
@@ -649,16 +663,30 @@ mod waits {
         .await
         .unwrap();
         let runtime = host.engine.flow030();
-        let gap = runtime.install_operator_test_hook("approval.admission");
+        let gap = runtime.install_operator_test_hook(point);
         host.submit_person(submit(root, "first")).await.unwrap();
         timeout(Duration::from_secs(10), gap.reached())
             .await
             .unwrap();
-        let (effect, started, receipt): (String, String, String) = sqlx::query_as(
-            "SELECT h.effect_id,t.started_ms,h.receipt_json FROM engine_flow030_handoffs h
-             JOIN engine_flow030_handoff_clock t ON t.start_effect_id=h.effect_id
-             WHERE NOT EXISTS(SELECT 1 FROM engine_flow030_clock_works w WHERE w.start_effect_id=h.effect_id)",
-        ).fetch_one(&host.pool).await.unwrap();
+        let row = sqlx::query(
+            "SELECT o.effect_id,o.status,t.started_ms,h.receipt_json
+             FROM engine_flow030_outbox o LEFT JOIN engine_flow030_handoffs h USING(effect_id)
+             LEFT JOIN engine_flow030_handoff_clock t ON t.start_effect_id=h.effect_id
+             WHERE o.effect_json ->> '$.kind.step[0]'='left'",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        let effect: String = row.get("effect_id");
+        let started: Option<String> = row.get("started_ms");
+        let receipt: Option<String> = row.get("receipt_json");
+        let published = point == "approval.admission";
+        assert_eq!(
+            row.get::<&str, _>("status"),
+            if published { "settled" } else { "pending" }
+        );
+        assert_eq!(started.is_some(), published);
+        assert_eq!(receipt.is_some(), published);
         runtime
             .supervisors
             .crash_operator_fixture(&id.system_start_id)
@@ -667,11 +695,36 @@ mod waits {
             .cancel_owned(&format!("flow030:{}:{effect}", id.system_start_id))
             .await
             .unwrap();
+        if legacy_uncertain {
+            // Simulate the durable intermediate state written by a two-commit
+            // host. No evidence proves whether the claim reached its owner.
+            let changed = sqlx::query(
+                "UPDATE engine_flow030_outbox SET status='uncertain' WHERE effect_id=? AND status='pending'",
+            ).bind(&effect).execute(&host.pool).await.unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+        }
         host.pool.close().await;
         drop(host);
 
         let after = open().await.unwrap();
-        let page = after.humans(scope.clone(), None).await.unwrap();
+        if legacy_uncertain {
+            assert!(after.runs().await.unwrap()[0].interrupted);
+            assert_eq!(after.humans(scope.clone(), None).await.unwrap().total, "1");
+            after.shutdown(&[]).await.unwrap();
+            after.close().await.unwrap();
+            return;
+        }
+        let page = timeout(Duration::from_secs(10), async {
+            loop {
+                let page = after.humans(scope.clone(), None).await.unwrap();
+                if page.total != "1" {
+                    break page;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(page.total, "2", "{page:?}");
         let mut open_requests = page.requests.into_iter().filter(|e| e.status == "open");
         let left = open_requests.next().unwrap();
@@ -687,7 +740,11 @@ mod waits {
         .fetch_one(&after.pool)
         .await
         .unwrap();
-        assert_eq!(recorded, (receipt, started.clone(), started));
+        assert_eq!(recorded.1, recorded.2);
+        if let (Some(receipt), Some(started)) = (receipt, started) {
+            assert_eq!(recorded.0, receipt);
+            assert_eq!(recorded.1, started);
+        }
         after.submit_person(submit(left, "second")).await.unwrap();
         timeout(
             Duration::from_secs(10),

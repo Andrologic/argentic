@@ -35,18 +35,26 @@ impl HostExecutor030 for HumanExecutor030 {
             let host = app.clone();
             #[cfg(test)]
             host.flow030().operator_test_yield("approval.claim").await;
-            let claim = flow::claim_expected_with_start_capacity(
-                host.flow030(),
-                &host,
-                &pool,
-                &effect.identity,
-                &effect.id,
-                &capacity,
-            )
-            .await?
-            .ok_or_else(|| failure("STALE_REFERENCE", "approval", "Approval start changed"))?;
-            let request_id = claim.request_id();
-            claim.handoff_host(&tasks, std::future::pending()).await?;
+            let stale = || failure("STALE_REFERENCE", "approval", "Approval start changed");
+            let request_id = if inspection.capture.versions.contract == argentic_core::AGSDL_070 {
+                flow::handoff_approval(&host, &pool, &tasks, &effect, &capacity)
+                    .await?
+                    .ok_or_else(stale)?
+            } else {
+                let claim = flow::claim_expected_with_start_capacity(
+                    host.flow030(),
+                    &host,
+                    &pool,
+                    &effect.identity,
+                    &effect.id,
+                    &capacity,
+                )
+                .await?
+                .ok_or_else(stale)?;
+                let request = claim.request_id();
+                claim.handoff_host(&tasks, std::future::pending()).await?;
+                request
+            };
             let admission = async {
                 let broker = host
                     .flow030()
