@@ -570,7 +570,9 @@ async fn fixture_connection(root: &Path) -> SqliteConnection {
 // before opening the host to make recovery check the data, not a schema change.
 async fn corrupt(root: &Path, trigger: Option<&str>, mutation: &'static str) {
     let mut db = fixture_connection(root).await;
-    let mut tx = db.begin().await.unwrap();
+    // Some probes edit a live fixture. Claim the writer before reading the
+    // trigger so a concurrent journal commit cannot stale our WAL snapshot.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let restore = if let Some(name) = trigger {
         let sql: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE name=?")
             .bind(name)
