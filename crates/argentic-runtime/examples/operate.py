@@ -167,24 +167,131 @@ def show_expiry(flow):
             print("Échéance de la décision", expiry, flush=True)
 
 
-def decision(request):
-    flow = json.loads(request["flowJson"])
-    content = flow["content"]
-    print(display(content["title"]))
-    show_expiry(flow)
-    if content.get("description"):
-        print(display(content["description"]))
-    if content.get("messageJson"):
-        print(display_message(content["messageJson"]))
-    choices = content["choices"]
+def choose(choices):
     print("Choix disponibles", display(choices))
     choice = input("Votre choix (Entrée pour quitter) > ")
     if not choice:
         raise EOFError
     if choice not in choices:
         raise RuntimeError("Choix inconnu. Aucune réponse envoyée.")
-    comment = input("Commentaire > ")
-    return {"kind": "approval", "choice": choice, "comment": comment}
+    return choice
+
+
+def public_field(name, field, content):
+    """Écarter les champs privés et les demandes explicites d’identifiants."""
+    if (field.get("writeOnly") or field.get("readOnly")
+            or field.get("format") == "password" or name.casefold() == "pin"):
+        return False
+    labels = [name, field.get("title", ""), field.get("description", ""),
+              content["question"], content.get("expectedResponse", "")]
+    text = unicodedata.normalize("NFKD", " ".join(labels).casefold())
+    compact = "".join(c for c in text if c.isalnum())
+    return not any(word in compact for word in (
+        "password", "passwd", "motdepasse", "secret", "apikey", "cleapi", "privatekey",
+        "cleprivee", "token", "jetondacces",
+    ))
+
+
+def mcp_answer(content):
+    """Ne proposer que le formulaire MCP public à un seul champ texte."""
+    contract = content.get("answerContract")
+    if not isinstance(contract, dict) or contract.get("kind") != "available":
+        raise RuntimeError("Contrat de réponse MCP indisponible.")
+    value = contract.get("value")
+    if not isinstance(value, dict) or value.get("protocol") != "mcp":
+        raise RuntimeError("Contrat de réponse MCP indisponible.")
+    raw = value.get("schemaJson") or ""
+    try:
+        schema = json.loads(raw, parse_int=str, parse_float=str)
+        properties = schema["properties"]
+        form = properties["content"]
+        (name, field), = form["properties"].items()
+        supported = (
+            schema["type"] == form["type"] == "object"
+            and schema["required"] == ["action"]
+            and properties["action"]["enum"] == ["accept", "decline", "cancel"]
+            and form.get("required", []) in ([], [name])
+            and field["type"] == "string" and name.strip()
+            and content["question"].strip() not in ("", "Content unavailable")
+            and public_field(name, field, content)
+        )
+    except (ValueError, KeyError, TypeError, AttributeError):
+        supported = False
+    if not supported:
+        raise RuntimeError("Ce client exige une question MCP à un seul champ texte public.")
+    print("Question MCP", display(content["question"]))
+    if content.get("expectedResponse"):
+        print("Réponse attendue", display(content["expectedResponse"]))
+    print("Contrat de réponse", display_message(raw))
+    print("La réponse sera enregistrée par l’hôte et destinée à l’outil. Ne saisissez aucun secret.")
+    actions = {"répondre": "accept", "refuser": "decline", "annuler": "cancel"}
+    answer = {"action": actions[choose(list(actions))]}
+    if answer["action"] == "accept":
+        text = input(f"Texte public pour {display(name)} (Entrée pour quitter) > ")
+        if not text.strip():
+            raise EOFError
+        choose(["envoyer"])
+        answer["content"] = {name: text}
+    return {"kind": "question", "answerJson": json.dumps(answer, ensure_ascii=False)}
+
+
+def decision(request, *, all_requests=False):
+    flow = json.loads(request["flowJson"])
+    content = flow["content"]
+    kind = content.get("kind")
+    if kind == "flowChoice":
+        print(display(content["title"]))
+        show_expiry(flow)
+        if content.get("description"):
+            print(display(content["description"]))
+        if content.get("messageJson"):
+            print(display_message(content["messageJson"]))
+        choices = content.get("choices")
+        if not isinstance(choices, list) or not choices or not all(isinstance(s, str) for s in choices):
+            raise RuntimeError("Le contenu de la décision ne peut pas être vérifié.")
+        choice = choose(choices)
+        return {"kind": "approval", "choice": choice, "comment": input("Commentaire > ")}
+    if not all_requests:
+        raise RuntimeError("Cette demande nécessite review avec --all-requests.")
+    clock = flow.get("clock") or {}
+    opened = (clock.get("value") or {}).get("openedAtMs")
+    if (clock.get("kind") != "available" or not isinstance(opened, str) or not opened.isdecimal()
+            or request.get("status") != "open"
+            or (flow.get("state") or {}).get("kind") != "open"
+            or any(not flow.get(key) or flow[key] != request.get(key)
+                   for key in ("id", "revision", "workIds"))):
+        raise RuntimeError("Impossible de vérifier l’ouverture de la demande.")
+    print("Demande", display(request["id"]), "révision", display(request["revision"]))
+    print("Travaux concernés", display(flow["workIds"]))
+    print("Ouverture", deadline(int(opened)))
+    show_expiry(flow)
+    if kind == "question":
+        return mcp_answer(content)
+    if kind == "plan":
+        plan = content.get("plan") or ""
+        if not isinstance(plan, str) or plan.strip() in ("", "Content unavailable"):
+            raise RuntimeError("Plan indisponible.")
+        print("Plan proposé", display(plan))
+        allow = "approuver"
+    elif kind == "actionApproval":
+        raw = content.get("actionJson") or ""
+        try:
+            native = json.loads(raw, parse_int=str, parse_float=str)["nativeRequest"]
+            method, params = native["method"], native["params"]
+        except (ValueError, KeyError, TypeError):
+            raise RuntimeError("Détails de l’action indisponibles.") from None
+        if not (isinstance(method, str) and method.strip() and isinstance(params, dict) and params):
+            raise RuntimeError("Détails de l’action indisponibles.")
+        print("Action demandée", display(content.get("title", "")))
+        print(display_message(raw))
+        allow = "autoriser"
+    else:
+        raise RuntimeError("Type de demande inconnu. Aucune réponse envoyée.")
+    reply = choose([allow, "refuser"])
+    if kind == "plan" and reply == "refuser":
+        print("Un commentaire peut demander une révision du plan. Laissez vide pour le refuser.")
+    return {"kind": "decision", "decision": "yes" if reply == allow else "no",
+            "comment": input("Commentaire > ")}
 
 
 def needs_refresh(page):
@@ -237,15 +344,39 @@ def read_snapshot(call, query, page=None):
         delay = min(delay * 2, 0.25)
 
 
+def request_label(content):
+    kind = content.get("kind")
+    if kind == "flowChoice":
+        return display(content.get("title", "Choix du workflow"))
+    return {"plan": "Plan", "actionApproval": "Autorisation d’action",
+            "question": "Question MCP"}.get(kind, "Demande non reconnue")
+
+
 def decision_outcome(state):
-    if state["kind"] == "expired":
-        return "échéance dépassée"
-    if state["kind"] == "cancelled":
-        return "décision annulée"
+    kind = state["kind"]
+    if kind not in ("resolved", "consumed"):
+        return {
+            "expired": "échéance dépassée", "cancelled": "décision annulée",
+            "submitted": "réponse déposée, arbitrage en attente",
+            "uncertain": "remise incertaine, ne renvoyez pas la réponse",
+        }.get(kind, "sans décision")
     resolution = state.get("resolution") or {}
     answer = (resolution.get("answer") or {}).get("answer") or {}
-    if resolution.get("accepted") and "choice" in answer:
-        return display(answer["choice"])
+    if resolution.get("accepted") is not True:
+        return "sans décision"
+    suffix = " (remise en attente)" if kind == "resolved" else ""
+    if "choice" in answer:
+        return display(answer["choice"]) + suffix
+    if answer.get("decision") in ("yes", "no"):
+        return ("accord" if answer["decision"] == "yes" else "refus") + suffix
+    if answer.get("kind") == "question":
+        # Le texte d’une réponse ne doit pas être repris dans le bilan.
+        try:
+            action = json.loads(answer["answerJson"], parse_int=str)["action"]
+        except (ValueError, KeyError, TypeError):
+            return "réponse non vérifiable"
+        return {"accept": "réponse acceptée", "decline": "refus",
+                "cancel": "annulation"}.get(action, "sans décision") + suffix
     return "sans décision"
 
 
@@ -281,8 +412,9 @@ def finish(call, query, page):
             print("Décision indisponible, le journal est incohérent.")
             continue
         flow = json.loads(request.get("flowJson") or "{}")
-        if flow.get("content", {}).get("kind") == "flowChoice":
-            print(display(flow["content"]["title"]), "→", decision_outcome(flow["state"]))
+        if "state" in flow:
+            print(request_label(flow["content"]), "→", decision_outcome(flow["state"]),
+                  "· demande", display(request["id"]))
     print("Rejeu du journal (hors attestation)" if attested else "Rejeu", display(status))
     totals = call("usage", query=query)["totals"]
     metrics = totals.pop("metrics")
@@ -333,7 +465,7 @@ def active_steps(call, query, view):
     return active
 
 
-def observe(call, query, interactive, seen):
+def observe(call, query, interactive, seen, *, all_requests=False):
     page = None
     previous = None
     was_paused = False
@@ -364,31 +496,69 @@ def observe(call, query, interactive, seen):
         if active != previous:
             print("Étapes actives", display(active), flush=True)
             previous = active
+        blocked = None
         for request in humans["requests"]:
+            if request["status"] == "unavailable" and request["id"] not in seen:
+                print("Décision indisponible", display(request["id"]), flush=True)
+                seen.add(request["id"])
             if request["status"] != "open" or request["id"] in seen:
                 continue
             flow = json.loads(request.get("flowJson") or "{}")
             content = flow.get("content", {})
-            if content.get("kind") != "flowChoice":
-                raise RuntimeError("Une demande requiert le client complet de l’opérateur.")
-            if not content.get("choices"):
-                raise RuntimeError("Le contenu de la décision ne peut pas être vérifié.")
             if interactive and not view["stopping"]:
-                return request
-            print("Décision en attente", display(content["title"]), flush=True)
+                if all_requests and flow.get("scope") != humans["scope"]:
+                    blocked = "La demande ne correspond pas à cette exécution."
+                elif content.get("kind") == "flowChoice":
+                    if content.get("choices"):
+                        return request
+                    blocked = "Le contenu de la décision ne peut pas être vérifié."
+                elif content.get("kind") in ("plan", "actionApproval", "question"):
+                    if all_requests:
+                        return request
+                    blocked = "Cette demande nécessite review avec --all-requests."
+                else:
+                    blocked = "Type de demande inconnu. Aucune réponse envoyée."
+                continue
+            print("Décision en attente", request_label(content), display(request["id"]), flush=True)
             show_expiry(flow)
-            if not interactive:
-                seen.add(request["id"])
+            seen.add(request["id"])
+        if blocked:
+            raise RuntimeError(blocked)
         page = read_changes(call, query, page["cursor"], follow=True)
 
 
+def decision_target(request):
+    flow = json.loads(request["flowJson"])
+    # L’observation et les compteurs des travaux évoluent pendant la saisie.
+    value = (flow.get("clock") or {}).get("value") or {}
+    value.pop("observedAtMs", None)
+    value.pop("works", None)
+    return request["revision"], request["workIds"], flow
+
+
+def check_current(call, query, request):
+    """Un consentement porte sur la demande affichée avant la déconnexion."""
+    snapshot = read_snapshot(call, query)["snapshot"]
+    view = snapshot["projection"]
+    if not view["stopping"] and view["verdict"] is None and not view.get("stopResolution"):
+        for current in snapshot["humans"]["requests"]:
+            if current["id"] == request["id"] and current["status"] == "open":
+                if decision_target(current) == decision_target(request):
+                    return
+    raise RuntimeError("La demande a changé ou a pris fin. Aucune réponse envoyée.")
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=["start", "watch", "review"])
     parser.add_argument("request", help="identifiant stable de la demande de démarrage")
     parser.add_argument("--data", required=True, help="répertoire du serveur local")
     parser.add_argument("--host", default="argentic-host", help="chemin du binaire")
+    parser.add_argument("--all-requests", action="store_true",
+                        help="avec review, inclure les plans, les actions et les questions MCP texte")
     args = parser.parse_args()
+    if args.all_requests and args.action != "review":
+        parser.error("--all-requests s’utilise avec review")
     with connection(args) as call:
         run = locate(call, args)
     identity = run["receipt"]["identity"]
@@ -400,12 +570,14 @@ def main():
     seen = set()
     while True:
         with connection(args) as call:
-            request = observe(call, query, args.action == "review", seen)
+            request = observe(call, query, args.action == "review", seen,
+                              all_requests=args.all_requests)
         if request is None:
             return
         # Ne réserver aucune connexion pendant la réflexion de la personne.
-        answer = decision(request)
+        answer = decision(request, all_requests=args.all_requests)
         with connection(args) as call:
+            check_current(call, query, request)
             receipt = call("answer", input={
                 "scope": scope, "requestId": request["id"],
                 "expectedRevision": request["revision"],

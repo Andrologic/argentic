@@ -122,6 +122,43 @@ Le client décode `flowJson` et affiche
 une décision annulée et un choix accepté. Un reçu de dépôt seul ne vaut
 pas décision.
 
+## Examiner les demandes d’un agent
+
+`watch` signale aussi les plans, les autorisations d’action et les questions
+MCP sans jamais demander de réponse. Par défaut, `review` propose uniquement
+les choix déclarés dans le workflow. Pour examiner aussi les demandes des
+agents, relancez le client avec l’option explicite `--all-requests`.
+
+```sh
+client review revue-1 --all-requests
+```
+
+Le client affiche l’identifiant, la révision, les travaux concernés,
+l’heure d’ouverture en UTC et l’échéance éventuelle. Vérifiez le contenu
+complet avant de saisir l’un des choix proposés.
+
+- Pour un **plan**, saisissez `approuver` ou `refuser`. Un refus avec
+  commentaire peut demander une révision. Laissez le commentaire vide
+  pour refuser le plan sans demander de modification.
+- Pour une **action**, lisez la requête JSON, notamment la méthode et les
+  paramètres, puis saisissez `autoriser` ou `refuser`. L’hôte contrôle
+  encore la politique et la validité de la demande.
+- Pour une **question MCP**, vérifiez le contrat affiché. Le client accepte
+  un seul champ texte public. Choisissez `répondre`, saisissez le texte,
+  puis confirmez par `envoyer`. L’hôte conserve la réponse et la destine
+  à l’outil. **Ne saisissez aucun secret.** Le client filtre les champs
+  privés reconnaissables, mais seul l’opérateur peut juger la sensibilité
+  du texte demandé. Les choix `refuser` et `annuler` transmettent
+  respectivement `decline` et `cancel` à MCP.
+
+Appuyez sur Entrée au moment du choix ou de la confirmation pour quitter
+sans rien envoyer. Le client refuse les contenus illisibles et les contrats
+incompatibles. Cette option ne modifie ni les droits de l’agent ni les capacités de son
+harnais. Les [questions MCP d’un agent](../crates/argentic-runtime/HOST.md#remote-endpoints-and-codex-equipment)
+nécessitent notamment l’activation explicite de `with_agent_mcp_questions`
+par l’hôte embarqué. Pour une entrée de démarrage personnalisée, utilisez
+les [commandes du protocole](../crates/argentic-runtime/HOST.md#commands).
+
 ## Reprendre l’observation
 
 `watch` et `review` retrouvent le démarrage conservé par son `requestId`.
@@ -153,9 +190,13 @@ les deux listes en mémoire et inclut les décisions de toutes les pages
 dans le bilan final.
 
 Le client libère la connexion pendant votre réflexion. Une demande peut
-expirer ou recevoir une autre réponse entre-temps. L’hôte vérifie la
-révision de la demande et arbitre les réponses concurrentes. Le client
-ne reporte jamais votre choix sur une nouvelle demande.
+expirer ou recevoir une autre réponse entre-temps. Le client relit la
+demande avant l’envoi et abandonne la réponse si elle a changé. L’hôte
+vérifie la révision et arbitre les réponses concurrentes. Le client
+ne reporte jamais votre choix sur une nouvelle demande. Le bilan distingue
+le dépôt, la résolution acceptée et la remise à son destinataire. Si la
+remise est incertaine, ne renvoyez pas la réponse et ne relancez pas l’outil.
+Le bilan ne reproduit pas le texte de la réponse MCP.
 
 Si l’opérateur a mis le workflow en pause, les décisions ouvertes restent
 accessibles avec `review`. Le client affiche leur échéance en UTC lorsque
@@ -178,11 +219,6 @@ la fin du travail ou une mise en quarantaine de la récupération. Consultez
 Si l’opérateur a attesté la fin du travail avec `resolveStop`, le suivi
 s’achève sans verdict AgSDL. Le rejeu du journal ne vérifie pas cette
 attestation. Le client ne l’affiche pas et ne l’envoie jamais.
-
-Le client prend uniquement en charge les choix d’approbation déclarés
-dans le workflow. Pour une question d’agent, une autorisation d’outil
-ou une entrée personnalisée, utilisez les
-[commandes du protocole](../crates/argentic-runtime/HOST.md#commands).
 
 Fermer un client conserve le travail du serveur. Arrêter le serveur avec
 Ctrl-C déclenche le retrait des exécutions. Une panne de l’hôte interrompt

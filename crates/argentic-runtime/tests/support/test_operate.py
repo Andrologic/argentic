@@ -4,7 +4,7 @@ import io
 import json
 import runpy
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -40,6 +40,165 @@ def first(name, *, open_choice=True):
 def steps(name):
     activation = {"kind": "activation", "value": {"step": [name], "phase": "running"}}
     return {"items": [activation], "nextPage": None}
+
+
+def human(kind, **content):
+    base = {"id": kind, "revision": "1", "workIds": ["work"]}
+    clock = {"kind": "available", "value": {"openedAtMs": "123", "timeoutMs": "60e3"}}
+    flow = {**base, "scope": SCOPE, "clock": clock, "state": {"kind": "open"},
+            "content": {"kind": kind, **content}}
+    return {**base, "status": "open", "flowJson": json.dumps(flow)}
+
+
+def question(name="day", **constraints):
+    field = {"type": "string", "minLength": 2, **constraints}
+    schema = {"type": "object", "required": ["action"], "properties": {
+        "action": {"enum": ["accept", "decline", "cancel"]},
+        "content": {"type": "object", "properties": {name: field}, "required": [name]},
+    }}
+    contract = {"kind": "available", "value": {"protocol": "mcp", "schemaJson": json.dumps(schema)}}
+    return human("question", question="Quel jour ?", expectedResponse="Jour de la semaine",
+                 answerContract=contract)
+
+
+def snapshot(*requests, verdict=None):
+    projection = {"items": [], "verdict": verdict, "stopping": False, "nextPage": None}
+    humans = {"scope": SCOPE, "requests": requests, "nextPage": None}
+    return {"cursor": "cursor", "snapshot": {"projection": projection, "humans": humans}}
+
+
+class HumanReview(unittest.TestCase):
+    def test_watch_stays_passive_even_for_unknown_requests_and_review_requires_opt_in(self):
+        requests = [human("future"), human("plan", plan="A"), human("actionApproval"), question()]
+        initial = snapshot(*requests)
+        final = snapshot(verdict="cancelled")
+        metrics = {"inputTokens": None, "outputTokens": None, "costNanoUsd": None}
+        call = Mock(side_effect=[initial, final, {"status": "consistent"}, final,
+                                 {"totals": {"metrics": metrics}}])
+        with patch("builtins.input") as prompt, redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(client.observe(call, QUERY, False, set()))
+            self.assertEqual(out.getvalue().count("Décision en attente"), len(requests))
+            self.assertEqual([x.args[0] for x in call.call_args_list],
+                             ["changes", "subscribe", "verify", "changes", "usage"])
+            with self.assertRaisesRegex(RuntimeError, "--all-requests"):
+                client.observe(Mock(return_value=initial), QUERY, True, set())
+            mixed = snapshot(*requests, pending("choice"))
+            self.assertEqual(client.observe(Mock(return_value=mixed), QUERY, True, set()),
+                             pending("choice"))
+            prompt.assert_not_called()
+
+    def test_actions_and_plans_require_an_exact_verb_after_full_display(self):
+        big = "9" * 4301
+        raw = ('{"nativeRequest":{"method":"read","params":{"bytes":' + big
+               + ',"amount":12.300,"label":"\\u001b[0m"}}}')
+        action = human("actionApproval", title="Lecture\u202e", actionJson=raw)
+        plan = human("plan", plan="Étape 1\nÉtape 2")
+        for request, yes, shown in ((plan, "approuver", "Étape 2"), (action, "autoriser", raw)):
+            for value, decision in ((yes, "yes"), ("refuser", "no")):
+                with self.subTest(value=value), redirect_stdout(io.StringIO()) as out:
+                    with patch("builtins.input", side_effect=[value, "commentaire"]):
+                        answer = client.decision(request, all_requests=True)
+                    self.assertEqual(answer, {"kind": "decision", "decision": decision,
+                                              "comment": "commentaire"})
+                    for part in ("00:00:00.123 UTC", "00:01:00.123 UTC", shown):
+                        self.assertIn(part, out.getvalue())
+                    self.assertNotIn("\u202e", out.getvalue())
+                    self.assertNotIn("\x1b", out.getvalue())
+            for choice, error in (("", EOFError), ("yes", RuntimeError), (" " + yes, RuntimeError)):
+                with patch("builtins.input", return_value=choice), redirect_stdout(io.StringIO()):
+                    with self.assertRaises(error):
+                        client.decision(request, all_requests=True)
+
+    def test_only_a_supported_public_contract_can_prompt(self):
+        invalid = [human("plan", plan="Content unavailable"), human("actionApproval", actionJson="{}"),
+                   {**human("plan", plan="A"), "revision": "2"},
+                   human("question", question="?", answerContract={"kind": "unavailable"}),
+                   question(type="integer"), question(writeOnly=True), question("api_key"),
+                   question(description="Votre mot de passe")]
+        for request in invalid:
+            with self.subTest(request=request), redirect_stdout(io.StringIO()):
+                with patch("builtins.input") as prompt, self.assertRaises(RuntimeError):
+                    client.decision(request, all_requests=True)
+                prompt.assert_not_called()
+
+    def test_mcp_text_needs_confirmation_and_is_absent_from_the_summary(self):
+        for reply, action in ((["répondre", "lundi", "envoyer"], "accept"),
+                              (["refuser"], "decline"), (["annuler"], "cancel")):
+            with patch("builtins.input", side_effect=reply), redirect_stdout(io.StringIO()) as out:
+                answer = client.decision(question(), all_requests=True)
+                self.assertEqual(answer["kind"], "question")
+                expected = {"action": action}
+                if action == "accept":
+                    expected["content"] = {"day": "lundi"}
+                self.assertEqual(json.loads(answer["answerJson"]), expected)
+                for part in ("Quel jour ?", "Jour de la semaine", "minLength", "secret"):
+                    self.assertIn(part, out.getvalue())
+                state = {"kind": "consumed", "resolution": {"accepted": True,
+                         "answer": {"answer": answer}}}
+                self.assertNotIn("lundi", out.getvalue() + client.decision_outcome(state))
+        for reply in (["lundi"], ["répondre", ""], ["répondre", "lundi", ""]):
+            with patch("builtins.input", side_effect=reply), redirect_stdout(io.StringIO()):
+                with self.assertRaises((EOFError, RuntimeError)):
+                    client.decision(question(), all_requests=True)
+
+    def test_disconnect_before_input_and_never_resubmit_a_replaced_plan(self):
+        plan = human("plan", plan="A")
+        run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}
+        call = Mock(side_effect=[{"runs": [run]}, snapshot(plan), snapshot(human("plan", plan="B"))])
+        connected = False
+
+        @contextmanager
+        def connection(args):
+            nonlocal connected
+            connected = True
+            try:
+                yield call
+            finally:
+                connected = False
+
+        def reader(prompt):
+            self.assertFalse(connected)
+            return "approuver" if "choix" in prompt else ""
+
+        argv = ["operate.py", "review", "demo", "--data", "data", "--all-requests"]
+        with patch.dict(client.main.__globals__, connection=connection), patch("sys.argv", argv):
+            with patch("builtins.input", side_effect=reader), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "a changé"):
+                    client.main()
+        self.assertEqual([x.args[0] for x in call.call_args_list], ["runs", "changes", "changes"])
+
+    def test_confirmed_text_uses_the_captured_scope_without_echo_or_resubmission(self):
+        req = question()
+        observed = json.loads(req["flowJson"])
+        observed["clock"]["value"]["observedAtMs"] = "500"
+        refreshed = {**req, "flowJson": json.dumps(observed)}
+        run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}
+        call = Mock(side_effect=[{"runs": [run]}, snapshot(req), snapshot(refreshed),
+                                 RuntimeError("Connexion perdue")])
+        argv = ["operate.py", "review", "demo", "--data", "data", "--all-requests"]
+        with patch.dict(client.main.__globals__, connection=lambda args: nullcontext(call)):
+            with patch("sys.argv", argv), redirect_stdout(io.StringIO()) as out:
+                with patch("builtins.input", side_effect=["répondre", "lundi", "envoyer"]), \
+                        self.assertRaisesRegex(RuntimeError, "perdue"):
+                    client.main()
+                self.assertNotIn("lundi", out.getvalue())
+        self.assertEqual([x.args[0] for x in call.call_args_list],
+                         ["runs", "changes", "changes", "answer"])
+        sent = call.call_args.kwargs["input"]
+        self.assertEqual(sent["scope"], SCOPE)
+        self.assertEqual(sent["requestId"], req["id"])
+        self.assertEqual(sent["expectedRevision"], req["revision"])
+        self.assertEqual(json.loads(sent["answer"]["answerJson"]),
+                         {"action": "accept", "content": {"day": "lundi"}})
+
+    def test_a_receipt_or_an_uncertain_delivery_is_not_a_confirmed_decision(self):
+        state = {"resolution": {"accepted": True, "answer": {"answer": {"decision": "yes"}}}}
+        for kind, expected in (("submitted", "arbitrage en attente"), ("uncertain", "incertaine"),
+                               ("resolved", "accord (remise en attente)"), ("consumed", "accord")):
+            result = client.decision_outcome(dict(state, kind=kind))
+            self.assertIn(expected, result)
+            if kind in ("submitted", "uncertain"):
+                self.assertNotIn("accord", result)
 
 
 class ReviewPagination(unittest.TestCase):
@@ -91,7 +250,8 @@ class OperatorDisplay(unittest.TestCase):
             ("1e10000000000000000000000", "hors plage"),
         ):
             clock = {"kind": "available", "value": {"openedAtMs": "123", "timeoutMs": duration}}
-            flow = {"clock": clock, "content": {"title": "Review", "choices": ["yes"]}}
+            flow = {"clock": clock,
+                    "content": {"kind": "flowChoice", "title": "Review", "choices": ["yes"]}}
             with self.subTest(duration=duration), redirect_stdout(io.StringIO()) as out:
                 with patch("builtins.input", side_effect=["yes", ""]):
                     answer = client.decision({"flowJson": json.dumps(flow)})
