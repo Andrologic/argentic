@@ -303,11 +303,14 @@ pub(crate) fn product_diagnostic030(
             return issue(refusal.pointer, &refusal.message);
         }
     }
-    for (pointer, step) in declared_steps030(document) {
-        if !matches!(
+    let supports_step = |step: &Value| {
+        matches!(
             step.get("type").and_then(Value::as_str),
             Some("agent" | "call" | "approval" | "join" | "compose")
-        ) {
+        ) || (document["contract"] == argentic_core::AGSDL_070 && step["type"] == "wait")
+    };
+    for (pointer, step) in declared_steps030(document) {
+        if !supports_step(step) {
             return issue(pointer, "agsdl.execution.codexStepType030");
         }
         if let Some(limit) = step.get("maxVisits") {
@@ -330,14 +333,8 @@ pub(crate) fn product_diagnostic030(
                 .replace('~', "~0")
                 .replace('/', "~1")
         );
-        if !matches!(
-            step.get("type").and_then(Value::as_str),
-            Some("agent" | "call" | "approval" | "join" | "compose")
-        ) {
-            return issue(
-                pointer,
-                "Only agent, call, approval and join steps are supported for this run.",
-            );
+        if !supports_step(step) {
+            return issue(pointer, "Step type is unavailable for this AgSDL edition.");
         }
     }
     None

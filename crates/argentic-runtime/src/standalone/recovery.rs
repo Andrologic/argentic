@@ -7,6 +7,7 @@ use crate::{
     permissions::{normalize_requested, EffectivePolicy, PathContext},
     persistence::{
         dto::{EngineContext, EngineOwner, EngineWork},
+        failure,
         flow030::{
             number, Activation030, FlowEffect030, FlowEffectKind030, FlowPlan030, FlowReceipt030,
             FlowState030, Instance030, WorkRef030, WorkResultRecord030,
@@ -21,6 +22,105 @@ use sqlx::{Row, SqliteConnection};
 use std::{collections::BTreeMap, sync::Arc};
 
 impl Host {
+    /// Do not fence a sleeping run simply because the executable was
+    /// accidentally reopened without its restart opt-in.
+    pub(super) async fn protect_pending_waits(&self) -> Result<()> {
+        let sleeping: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs r
+              JOIN engine_flow030_owners o USING(system_id,invocation_id)
+              WHERE o.status='live' AND NOT json_extract(r.state_json,'$.stopping')
+                AND json_extract(r.state_json,'$.verdict') IS NULL
+                AND EXISTS(SELECT 1 FROM json_each(r.state_json,'$.waits'))
+                AND NOT EXISTS(SELECT 1 FROM engine_flow030_interruptions i
+                  WHERE i.system_id=o.system_id))",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if sleeping {
+            return Err(failure(
+                "HOST_CAPABILITY",
+                "data",
+                "A durable wait is pending. Reopen with --resume-after-restart or Host::open_resuming.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Only advertise native wait support after checking the whole graph.
+    /// Standalone recovery can restore approvals and one continuous Argentic
+    /// conversation with its cumulative provider budget.
+    pub(super) fn qualify_waits(&self, document: &Value) -> Result<bool> {
+        if document["contract"] != argentic_core::AGSDL_070 {
+            return Ok(false);
+        }
+        let Some((pointer, _)) =
+            crate::api::declared_steps(document).find(|(_, step)| step["type"] == "wait")
+        else {
+            return Ok(false);
+        };
+        let missing = |message| failure("HOST_CAPABILITY", &pointer, message);
+        if !self.durable_waits {
+            return Err(missing(
+                "Durable wait requires --resume-after-restart or Host::open_resuming.",
+            ));
+        }
+        let now = self
+            .engine
+            .flow030()
+            .humans
+            .clock()
+            .wall_now_ms()
+            .ok_or_else(|| missing("Durable wait requires a UTC clock."))?;
+        for (address, step) in
+            crate::api::declared_steps(document).filter(|(_, s)| s["type"] == "wait")
+        {
+            if let Some(duration) =
+                argentic_core::durable_json::positive_integer(&step["durationMs"].to_string())
+                    .and_then(|n| n.parse::<u64>().ok())
+            {
+                if now.checked_add(duration).is_none() {
+                    return Err(failure(
+                        "HOST_CAPABILITY",
+                        &format!("{address}/durationMs"),
+                        "Durable wait requires a representable UTC deadline.",
+                    ));
+                }
+            }
+        }
+
+        let mut session = None;
+        for (_, step) in crate::api::declared_steps(document) {
+            match step["type"].as_str() {
+                Some("call") => {
+                    return Err(missing(
+                        "Standalone durable wait cannot restore a direct host call.",
+                    ))
+                }
+                Some("agent") => {
+                    let name = step["agent"].as_str().unwrap_or_default();
+                    let selector = step["instance"].as_str();
+                    let harness = document["agents"][name]["harness"].as_str();
+                    if !self.context.argentic_session_checkpoints
+                        || harness != Some("argentic")
+                        || !harness
+                            .and_then(|id| self.context.harnesses().get(id))
+                            .and_then(|adapter| adapter.session_capabilities())
+                            .is_some_and(|capabilities| capabilities.restart_checkpoint)
+                        || selector == Some("new")
+                        || session.is_some_and(|existing| existing != (name, selector))
+                    {
+                        return Err(missing(
+                            "Durable wait requires a single checkpointable Argentic conversation for agent steps.",
+                        ));
+                    }
+                    session = Some((name, selector));
+                }
+                _ => (),
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) async fn prepare_restart_executors(
         &self,
         db: &mut SqliteConnection,
@@ -109,20 +209,30 @@ async fn approval_checkpoint(
     for name in &handoffs {
         let name = name.as_ref().ok_or_else(unavailable)?;
         match document["agents"][name]["harness"].as_str() {
-            Some("codex") | None => return Err(unavailable()),
             Some("argentic") => agent = Some(name),
-            _ => (),
+            _ => return Err(unavailable()),
         }
     }
     let Some(agent) = agent else {
         return Ok(None);
     };
     let private: Value = serde_json::from_str(&capture.private_capture_json)?;
-    if approvals.is_empty()
+    // restartable_effects already proved that any remaining occurrence is
+    // a never-admitted recipient of a committed Wake. It has no history yet.
+    let pending = |a: &Activation030| {
+        capture.versions.contract == argentic_core::AGSDL_070
+            && a.physical
+            && a.occurrence.is_some()
+            && !approvals.contains_key(&a.id)
+    };
+    let continuing = capture.versions.contract == argentic_core::AGSDL_070
+        && (state.preparations.iter().any(|p| p.status == "pending")
+            || state.activations.iter().any(&pending));
+    if (approvals.is_empty() && state.waits.is_empty() && !continuing)
         || state
             .activations
             .iter()
-            .any(|a| a.physical && !approvals.contains_key(&a.id))
+            .any(|a| a.physical && !approvals.contains_key(&a.id) && !pending(a))
         || private.get(SessionResume::CAPTURE_KEY).is_some()
         || !number::canonical(&state.revision)
     {
@@ -131,7 +241,7 @@ async fn approval_checkpoint(
     let works: Vec<_> = state
         .activations
         .iter()
-        .filter(|a| a.agent.is_some() && a.start_effect_id.is_some())
+        .filter(|a| a.agent.is_some() && a.start_effect_id.is_some() && !pending(a))
         .collect();
     let latest = *works.last().ok_or_else(unavailable)?;
     let instance = latest.instance_id.as_deref().ok_or_else(unavailable)?;
@@ -153,7 +263,10 @@ async fn approval_checkpoint(
         || session.id != instance
         || session.agent != *agent
         || session.selector == Instance030::New
-        || session.current.is_some()
+        || session
+            .current
+            .as_ref()
+            .is_some_and(|id| !state.activations.iter().any(|a| a.id == *id && pending(a)))
         || !session.queue.is_empty()
         || session.discarded
     {
@@ -427,4 +540,66 @@ async fn accepted_event(
         return Err(unavailable());
     }
     Ok((receipt, body))
+}
+
+#[cfg(test)]
+mod waits {
+    use super::*;
+    use crate::standalone::HostOptions;
+    use std::collections::BTreeSet;
+
+    #[tokio::test]
+    async fn unsupported_graph_and_unrepresentable_wait_refuse_before_start() {
+        let application = include_str!("../../../argentic-core/tests/fixtures/conformance-070/cases/application-follow-up.json");
+        let bounds = include_str!(
+            "../../../argentic-core/tests/fixtures/conformance-070/cases/duration-bounds.json"
+        );
+        for (document, overflow, diagnostic) in [
+            (application, false, "resume-after-restart"),
+            (bounds, true, "representable UTC deadline"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let data = root.join("data");
+            let workspace = root.join("workspace");
+            let policy = root.join("policy.json");
+            let source = root.join("source.json");
+            let approval = br#"{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"sourceRevision":"1","permissions":"workspace","readOnly":false}"#;
+            std::fs::create_dir(&workspace).unwrap();
+            std::fs::write(&policy, approval).unwrap();
+            std::fs::write(&source, document).unwrap();
+            let digest = crate::source::sha256(approval);
+            let options = HostOptions::new(&data, &workspace, &source, &policy, &digest);
+            let allowed = BTreeSet::new();
+            let host = Host::open_configured(options, overflow.then_some(&allowed), Ok)
+                .await
+                .unwrap();
+            if overflow {
+                let clock = host.engine.flow030().humans.virtual_clock().await.unwrap();
+                clock.advance_to(u64::MAX - 1).unwrap();
+            }
+            let entry = crate::persistence::dto::EngineEntry {
+                delivery_id: "start".into(),
+                message_json: "{}".into(),
+            };
+            let failure = host
+                .preflight_with_harnesses(Some(&entry), &allowed)
+                .await
+                .unwrap_err()
+                .into_failure();
+            assert_eq!(failure.code, "HOST_CAPABILITY");
+            assert!(failure.message.contains(diagnostic), "{failure:?}");
+            let failure = host
+                .start_with_harnesses("refused".into(), Some(entry), &allowed)
+                .await
+                .unwrap_err();
+            assert_eq!(failure.code, "HOST_CAPABILITY");
+            let created:i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM engine_flow030_runs) + (SELECT count(*) FROM engine_flow030_outbox)"
+            ).fetch_one(&host.pool).await.unwrap();
+            assert_eq!(created, 0);
+            host.shutdown(&[]).await.unwrap();
+            host.close().await.unwrap();
+        }
+    }
 }

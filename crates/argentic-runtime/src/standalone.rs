@@ -503,6 +503,7 @@ pub struct Host {
     shutdown_complete: Arc<AtomicBool>,
     start_slots: Option<Arc<Semaphore>>,
     quarantined: u32,
+    durable_waits: bool,
 }
 
 const RUN_INVENTORY_PAGE_SIZE: i64 = 100;
@@ -818,7 +819,8 @@ impl Host {
         Self::open_configured(options, None, Ok).await
     }
 
-    /// Opens exclusive storage and resumes eligible unfinished 0.4 flow runs.
+    /// Opens exclusive storage and resumes eligible unfinished flows (0.4+).
+    /// Enables durable AgSDL 0.7 waits for restartable graphs.
     /// Retains private conversation and budget checkpoints for continuous Argentic work.
     /// Configure harnesses and resource limits before recovery starts. Use
     /// the same explicit harness authorizations required for a new Start.
@@ -980,10 +982,12 @@ impl Host {
             shutdown_complete: Arc::new(AtomicBool::new(false)),
             start_slots: None,
             quarantined: 0,
+            durable_waits: resume.is_some(),
         })?;
         let recovered = if let Some(allowed) = resume {
             host.prepare_recovery(allowed).await?
         } else {
+            host.protect_pending_waits().await?;
             api::interrupt_previous_runs(&host.pool).await?;
             Vec::new()
         };
@@ -1045,15 +1049,16 @@ impl Host {
             let Ok(authored) = argentic_core::durable_json::value(&capture.authored_source) else {
                 continue;
             };
-            if authored["agents"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .any(|(_, agent)| {
-                    agent["harness"].as_str().is_none_or(|id| {
-                        !allowed.contains(id) || self.context.harnesses().get(id).is_none()
+            if self.qualify_waits(&authored).is_err()
+                || authored["agents"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .any(|(_, agent)| {
+                        agent["harness"].as_str().is_none_or(|id| {
+                            !allowed.contains(id) || self.context.harnesses().get(id).is_none()
+                        })
                     })
-                })
             {
                 continue;
             }
@@ -1128,6 +1133,9 @@ impl Host {
             error.edition = edition.map(str::to_owned);
             return Err(error);
         }
+        let durable_waits = self
+            .qualify_waits(&doc)
+            .map_err(|error| inputs.opened.locate_error(error))?;
         let registered = self.context.harnesses();
         let qualification = if cfg!(target_os = "linux")
             && doc["mcpServers"]
@@ -1247,6 +1255,11 @@ impl Host {
             "harnesses":harnesses,"agents":agents,"hostCapabilities": if supports_approval {
                 json!([{"name":"approval","support":"native","evidenceJson":"{\"runtime\":\"flow-human-clock\"}"}])
             } else { json!([]) }});
+        if durable_waits {
+            registry["hostCapabilities"].as_array_mut().expect("native capabilities").push(
+                json!({"name":"wait","support":"native","evidenceJson":"{\"runtime\":\"sqlite-utc-wait\"}"})
+            );
+        }
         registry["version"] = json!(format!(
             "sha256:{}",
             digest(serde_json::to_vec(&(
@@ -1294,6 +1307,7 @@ impl Host {
             });
         }
         Ok(Prepared {
+            durable_waits,
             result: api::PreflightReport {
                 compilation: report,
                 mcp_qualification: qualification.mcp_servers,
@@ -1398,6 +1412,7 @@ impl Host {
             shutdown_complete: self.shutdown_complete.clone(),
             start_slots: None,
             quarantined: self.quarantined,
+            durable_waits: self.durable_waits,
         };
         let allowed_harnesses = allowed_harnesses.clone();
         let (mut reply, result) = oneshot::channel();
@@ -1800,6 +1815,7 @@ impl Host {
     }
 }
 struct Prepared {
+    durable_waits: bool,
     result: api::PreflightReport,
     observation: Value,
     scope: Value,
@@ -1998,6 +2014,13 @@ impl StartAuthority030 for Start<'_> {
             "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":entry_unassessed,
             "hostPolicySha256":inputs.policy_digest});
         if let Some(checkpoint) = &self.checkpoint {
+            if p.durable_waits {
+                return Err(failure(
+                    "HOST_CAPABILITY",
+                    "checkpoint",
+                    "Durable wait cannot restore a conversation imported from another run.",
+                ));
+            }
             let resume = prepare_resume(&self.host.pool, &r.source, &private, checkpoint).await?;
             private[SessionResume::CAPTURE_KEY] = serde_json::to_value(resume)?;
         }
