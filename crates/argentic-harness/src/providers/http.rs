@@ -64,7 +64,10 @@ pub fn validate_credential_endpoint(endpoint: &Url) -> Result<(), ProviderError>
 ///
 /// Create a separate pool for each runtime driving provider requests.
 #[derive(Clone)]
-pub struct HttpClient(Arc<ClientPools>);
+pub struct HttpClient {
+    pools: Arc<ClientPools>,
+    retry_observer: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 #[derive(Default)]
 struct ClientPools {
@@ -84,9 +87,36 @@ impl HttpClient {
     }
 
     fn with_initial_pool(counted: bool) -> Result<Self, ProviderError> {
-        let client = Self(Arc::default());
+        let client = Self {
+            pools: Arc::default(),
+            retry_observer: None,
+        };
         client.client(counted, false)?;
         Ok(client)
+    }
+
+    /// Observe the start of transport backoff on this handle and its future
+    /// clones. Existing handles still share the connection pools only. The
+    /// callback must return promptly and receives no request or response data.
+    /// Compatibility fallbacks for unsupported parameters do not trigger it.
+    pub fn with_retry_observer(mut self, observer: impl Fn() + Send + Sync + 'static) -> Self {
+        self.retry_observer = Some(Arc::new(observer));
+        self
+    }
+
+    async fn retry_wait(
+        &self,
+        budget: &TurnBudget,
+        cancel: &CancellationToken,
+        delay: Duration,
+    ) -> Result<(), ProviderError> {
+        budget.check(cancel)?;
+        if let Some(observer) = &self.retry_observer {
+            observer();
+        }
+        budget
+            .wait(cancel, tokio::time::sleep(delay.min(budget.remaining())))
+            .await
     }
 
     fn build(counted: bool, direct_loopback: bool) -> Result<Client, ProviderError> {
@@ -117,11 +147,11 @@ impl HttpClient {
 
     fn client(&self, counted: bool, direct_loopback: bool) -> Result<&Client, ProviderError> {
         let pool = if direct_loopback {
-            &self.0.authenticated_loopback
+            &self.pools.authenticated_loopback
         } else if counted {
-            &self.0.counted
+            &self.pools.counted
         } else {
-            &self.0.standard
+            &self.pools.standard
         };
         pool.get_or_init(|| Self::build(counted || direct_loopback, direct_loopback))
             .as_ref()
@@ -286,7 +316,7 @@ impl HttpStream {
                 Err((retryable, error)) => {
                     if retryable {
                         if let Some(delay) = backoff(retries, None) {
-                            budget.retry_wait(&cancel, delay).await?;
+                            self.client.retry_wait(&budget, &cancel, delay).await?;
                             retries += 1;
                             continue;
                         }
@@ -330,7 +360,7 @@ impl HttpStream {
                         retry_backoff().filter(|_| error.retry_before_first_chunk())
                     {
                         drop(output);
-                        budget.retry_wait(&cancel, delay).await?;
+                        self.client.retry_wait(&budget, &cancel, delay).await?;
                         retries += 1;
                         continue;
                     }
@@ -410,7 +440,7 @@ impl HttpStream {
                 retry_backoff().filter(|_| status.as_u16() == 429 || status.is_server_error())
             {
                 drop(response);
-                budget.retry_wait(&cancel, delay).await?;
+                self.client.retry_wait(&budget, &cancel, delay).await?;
                 retries += 1;
                 continue;
             }
@@ -517,15 +547,6 @@ impl TurnBudget {
                 .map_err(|_| ProviderError::ResponseTooLarge)?;
         }
         Ok(chunk)
-    }
-
-    async fn retry_wait(
-        &self,
-        cancel: &CancellationToken,
-        delay: Duration,
-    ) -> Result<(), ProviderError> {
-        self.wait(cancel, tokio::time::sleep(delay.min(self.remaining())))
-            .await
     }
 
     fn remaining(&self) -> Duration {
@@ -1460,6 +1481,33 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn retry_observers_are_local_to_a_handle_and_its_descendants() -> Result<(), ProviderError>
+    {
+        let pool = HttpClient::for_counted_run()?;
+        let observations = Arc::new(AtomicUsize::new(0));
+        let count = observations.clone();
+        let observed = pool.clone().with_retry_observer(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let budget = TurnBudget::new(TurnLimits::default(), DEFAULT_STREAM_IDLE_TIMEOUT);
+        let cancel = CancellationToken::new();
+        for handle in [&observed, &pool, &observed.clone()] {
+            assert!(std::ptr::eq(
+                pool.client(true, false)?,
+                handle.client(true, false)?,
+            ));
+            handle.retry_wait(&budget, &cancel, Duration::ZERO).await?;
+        }
+        cancel.cancel();
+        assert!(matches!(
+            observed.retry_wait(&budget, &cancel, Duration::ZERO).await,
+            Err(ProviderError::Cancelled)
+        ));
+        assert_eq!(observations.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
     #[test]
     fn initial_pool_matches_the_requests_and_the_other_pool_is_lazy() -> Result<(), ProviderError> {
         for counted in [false, true] {
@@ -1473,15 +1521,15 @@ pub(super) mod tests {
                 http.client(counted, false)?,
                 clone.client(counted, false)?
             ));
-            assert_eq!(http.0.standard.get().is_some(), !counted);
-            assert_eq!(http.0.counted.get().is_some(), counted);
+            assert_eq!(http.pools.standard.get().is_some(), !counted);
+            assert_eq!(http.pools.counted.get().is_some(), counted);
 
             assert!(std::ptr::eq(
                 http.client(!counted, false)?,
                 clone.client(!counted, false)?
             ));
-            assert!(http.0.standard.get().is_some());
-            assert!(http.0.counted.get().is_some());
+            assert!(http.pools.standard.get().is_some());
+            assert!(http.pools.counted.get().is_some());
         }
         Ok(())
     }
