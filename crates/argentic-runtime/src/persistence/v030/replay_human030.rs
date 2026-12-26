@@ -69,11 +69,26 @@ fn index_rows(
     Ok(indexed)
 }
 
+fn compact_output(
+    segment: &clock_journal030::Segment,
+    ticket: &crate::agsdl_host_clock030::HostClockInput030,
+) -> Result<crate::agsdl_host_clock030::HostClockOutput030> {
+    let job = segment.job(ticket).map_err(|e| e.message)?;
+    let raw = clock_journal030::evaluate(&job.to_string()).map_err(|e| e.message)?;
+    let response: Value = argentic_core::durable_json::value(&raw)?;
+    Ok(serde_json::from_str(
+        response["resultJson"]
+            .as_str()
+            .ok_or("Cannot reduce clock event")?,
+    )?)
+}
+
 pub(super) async fn verify(
     db: &mut SqliteConnection,
     state: &FlowState030,
     plan: &FlowPlan030,
     capture_json: &str,
+    paused_approvals: Option<&BTreeSet<String>>,
 ) -> Result<HumanProjection030> {
     let id = &state.identity;
     let mut document = None;
@@ -703,6 +718,66 @@ pub(super) async fn verify(
             {
                 superseded_retirement = event["workId"].as_str().map(str::to_owned);
             }
+            // The broker reserves the ack in the same commit that marks
+            // delivery acknowledged. Only adoption can reconcile its still
+            // undecided output. Replay here proves the entire committed prefix.
+            let adopting = if let Some(approvals) = paused_approvals {
+                require(
+                    compact
+                        && state.paused
+                        && !state.stopping
+                        && state.verdict.is_none()
+                        && plan.versions.contract == argentic_core::AGSDL_070
+                        && native_owner.try_get::<&str, _>("status")? == "live"
+                        && !interrupted
+                        && !approvals.is_empty(),
+                    "Invalid paused clock owner",
+                )?;
+                let expected = match kind {
+                    "ack" => {
+                        let request = event["requestId"]
+                            .as_str()
+                            .ok_or("Missing paused approval")?;
+                        require(
+                            approvals.contains(request),
+                            "Unrelated paused acknowledgment",
+                        )?;
+                        json!({"kind":"ack","requestId":request})
+                    }
+                    "tick" => json!({"kind":"tick"}),
+                    _ => return Err("Unexpected pending clock operation".into()),
+                };
+                require(
+                    uuid::Uuid::try_parse(&ticket.event_id).is_ok_and(|id| {
+                        id.get_version_num() == 4
+                            && id.get_variant() == uuid::Variant::RFC4122
+                            && id.to_string() == ticket.event_id
+                    }) && ticket.options_json == r#"{"maxSliceMs":2147483647}"#
+                        && ticket.event_json
+                            == json!({"owner":owner, "eventId":ticket.event_id,
+                            "nowMs":now.to_string(), "event":expected})
+                            .to_string()
+                        && serde_json::to_string(&ticket)?
+                            == row.try_get::<&str, _>("ticket_json")?,
+                    "Invalid paused clock reservation",
+                )?;
+                // Execute only the pure clock calculation. The broker will
+                // apply the exact ticket after transfer, without redelivery.
+                let output = compact_output(&segment, &ticket)?;
+                let receipt = argentic_core::durable_json::value(&output.receipt_json)?;
+                validate_projection(
+                    works.clone(),
+                    requests.clone(),
+                    submissions.clone(),
+                    observed,
+                    &envelope,
+                    &receipt,
+                    true,
+                )?;
+                true
+            } else {
+                false
+            };
             let legacy_interrupted_hold =
                 interruption.is_none() && interrupted && kind == "operatorHold";
             require(
@@ -710,7 +785,8 @@ pub(super) async fn verify(
                     || observed_interruption
                     || fenced_stop
                     || legacy_interrupted_hold
-                    || terminal_call_retirement)
+                    || terminal_call_retirement
+                    || adopting)
                     && index + 1 == events.len(),
                 "Uncommitted clock ticket",
             )?;
@@ -741,14 +817,7 @@ pub(super) async fn verify(
                 index_rows.get(index) == Some(&((index + 1) as i64, ticket.event_id.clone())),
                 "Clock event index differs",
             )?;
-            let job = segment.job(&ticket).map_err(|e| e.message)?;
-            let raw = clock_journal030::evaluate(&job.to_string()).map_err(|e| e.message)?;
-            let response: Value = argentic_core::durable_json::value(&raw)?;
-            let recomputed = serde_json::from_str(
-                response["resultJson"]
-                    .as_str()
-                    .ok_or("Cannot reduce clock event")?,
-            )?;
+            let recomputed = compact_output(&segment, &ticket)?;
             let (recomputed, _) = segment.seal(&ticket, recomputed).map_err(|e| e.message)?;
             require(
                 recomputed.receipt_json == output["receiptJson"]

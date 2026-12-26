@@ -502,7 +502,7 @@ async fn sequential_approval_batch_releases_only_the_next_item_after_restart() {
     let mut before = Process::open(root, POLICY, true).await;
     let started = before.result(json!({
         "op":"start","requestId":"fanout",
-        "entry":{"deliveryId":"entry","messageJson":json!({"resources":{"list":["A","B"]}}).to_string()}
+        "entry":{"deliveryId":"entry","messageJson":json!({"resources":{"list":{"value":["A","B"]}}}).to_string()}
     })).await;
     let identity = &started["receipt"]["identity"];
     let scope = json!({"systemStartId":identity["systemStartId"],"source":started["source"]});
@@ -729,5 +729,276 @@ async fn pending_steer_rejects_a_handoff_prior_admission_or_mismatched_recipient
         after.result(json!({"op":"quit","approved":[]})).await;
         assert!(after.child.wait().await.unwrap().success());
         assert!(!server.has_pending_request());
+    }
+}
+
+async fn settled_pause(process: &mut Process, scope: &Value) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let report = process.result(json!({"op":"verify","query":scope})).await;
+            if report["status"] == "consistent" {
+                break;
+            }
+            assert_eq!(report["status"], "unsettled", "{report}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Paused flow did not settle");
+}
+
+/// Pause either side of a human answer. The first job must already have
+/// checkpointed the single shared conversation when the process dies.
+async fn cut_paused_review(
+    server: &mut mock_chat::Server,
+    delayed: bool,
+    during_wait: bool,
+) -> (tempfile::TempDir, Value, Value, Value) {
+    let temp = agent_fixture(server, 2);
+    let root = temp.path();
+    let mut doc = mock_chat::document();
+    doc["contract"] = json!("agsdl-0.7.0");
+    doc["flow"] = json!({"entry":"lead","steps":{
+        "lead":{"type":"agent","agent":"worker","delivery":"queue","next":"gate"},
+        "gate":{"type":"approval","title":"Review","next":{"yes":"work"}},
+        "work":{"type":"agent","agent":"worker","delivery":"queue","prompt":"Final mission","next":[]}
+    }});
+    if delayed {
+        doc["flow"]["steps"]["gate"]["next"]["yes"] = json!("timer");
+        doc["flow"]["steps"]["timer"] = json!({"type":"wait","durationMs":1500,"next":"work"});
+    }
+    std::fs::write(root.join("source.json"), doc.to_string()).unwrap();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (identity, scope) = start(&mut before).await;
+    submit(server.next_for("lead").await, "Retained draft");
+    let gate = before.approval(&scope, None).await;
+    let mut projection = scope.clone();
+    projection["snapshotId"] = identity["snapshotId"].clone();
+    let pause = json!({"op":"controlRun","input":{"scope":projection,
+        "requestId":"pause","action":{"kind":"pauseRun"}}});
+    if !during_wait {
+        before.result(pause.clone()).await;
+    }
+    before.result(answer(&scope, &gate, "review")).await;
+    if during_wait {
+        waiting(&mut before, &scope).await;
+        before.result(pause).await;
+    }
+    // A terminal event and the native clock acknowledgment are separate
+    // transactions. Cut only after the latter has actually committed.
+    settled_pause(&mut before, &scope).await;
+    let page = before
+        .result(json!({"op":"inspect","query":projection}))
+        .await;
+    assert_eq!(page["paused"], true, "{page}");
+    let phase = if during_wait { "waiting" } else { "deferred" };
+    assert!(
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["value"]["phase"] == phase),
+        "{page}"
+    );
+    before.child.kill().await.unwrap();
+    assert!(!server.has_pending_request());
+    (temp, identity, scope, page)
+}
+
+#[tokio::test]
+async fn paused_checkpoint_keeps_acknowledged_results_and_waits_until_explicit_resume() {
+    for (delayed, during_wait) in [(false, false), (true, false), (true, true)] {
+        let mut server = mock_chat::Server::start().await;
+        let (temp, identity, scope, cut) =
+            cut_paused_review(&mut server, delayed, during_wait).await;
+        let root = temp.path();
+        if delayed && !during_wait {
+            let database = root.join("data/engine.sqlite");
+            stage_pending_tick(&database, &identity).await;
+            let offline = verify_path030(
+                &database,
+                identity["systemStartId"].as_str().unwrap(),
+                identity["flowInvocationId"].as_str().unwrap(),
+            )
+            .await;
+            assert_eq!(offline.divergence.unwrap().field, "human.readback");
+        }
+        let mut after = Process::open(root, POLICY, true).await;
+        let page = after.result(json!({"op":"inspect","query":scope})).await;
+        assert_eq!(page["paused"], true, "{page}");
+        assert_eq!(page["revision"], cut["revision"]);
+        assert_eq!(page["items"], cut["items"]);
+        assert!(page["verdict"].is_null());
+        let human = after.result(json!({"op":"humans","scope":scope})).await;
+        assert_eq!(human["total"], "1");
+        assert_ne!(human["requests"][0]["status"], "open");
+        if during_wait {
+            let (_, deadline) = waiting(&mut after, &scope).await;
+            sleep(Duration::from_millis(
+                deadline.saturating_sub(now_ms()) + 10,
+            ))
+            .await;
+            assert_eq!(waiting(&mut after, &scope).await.1, deadline);
+        }
+        assert!(!server.has_pending_request());
+        let resume = json!({"op":"controlRun","input":{"scope":page["scope"],
+            "requestId":"resume","action":{"kind":"resumeRun"}}});
+        let resumed_at = now_ms();
+        let receipt = after.result(resume.clone()).await;
+        assert_eq!(after.result(resume).await, receipt);
+        let work = server.next_for("after paused approval").await;
+        if delayed && !during_wait {
+            assert!(now_ms() >= resumed_at + 1500);
+        }
+        let messages = work.body["messages"].to_string();
+        for marker in [
+            "Review this",
+            "Result accepted.",
+            "Final mission",
+            "Approved",
+        ] {
+            assert_eq!(messages.matches(marker).count(), 1, "{messages}");
+        }
+        submit(work, "Done");
+        assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
+        after.result(json!({"op":"quit","approved":[]})).await;
+        assert!(after.child.wait().await.unwrap().success());
+        assert_eq!(owner_transfers(root).await, 1);
+        assert_eq!(
+            checkpoint_budget(&root.join("data/engine.sqlite")).await["remaining"],
+            0
+        );
+        assert!(!server.has_pending_request());
+        replay(root, &identity, i64::from(delayed)).await;
+    }
+}
+
+#[tokio::test]
+async fn paused_checkpoint_refuses_missing_or_misbound_approval_evidence() {
+    for (disable, mutation, restore) in [
+        (
+            "DROP TRIGGER engine_flow030_human_proof_retained",
+            "DELETE FROM engine_flow030_human_resolution_proofs",
+            "CREATE TRIGGER engine_flow030_human_proof_retained BEFORE DELETE ON engine_flow030_human_resolution_proofs\nBEGIN SELECT RAISE(ABORT,'retained native human resolution proof'); END",
+        ),
+        (
+            "DROP TRIGGER engine_flow030_human_proof_immutable",
+            "UPDATE engine_flow030_human_resolution_proofs
+             SET event_id=(SELECT event_id FROM engine_flow030_clock_events ORDER BY rowid LIMIT 1)",
+            "CREATE TRIGGER engine_flow030_human_proof_immutable BEFORE UPDATE ON engine_flow030_human_resolution_proofs\nBEGIN SELECT RAISE(ABORT,'immutable native human resolution proof'); END",
+        ),
+    ] {
+        let mut server = mock_chat::Server::start().await;
+        let (temp, identity, scope, _) = cut_paused_review(&mut server, true, false).await;
+        let root = temp.path();
+        let mut db = fixture_connection(root).await;
+        // Preserve the host schema so that adoption itself checks the record.
+        sqlx::query(disable).execute(&mut db).await.unwrap();
+        let affected = sqlx::query(mutation)
+            .execute(&mut db)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(affected, 1);
+        sqlx::query(restore).execute(&mut db).await.unwrap();
+        db.close().await.unwrap();
+        let mut after = Process::open(root, POLICY, true).await;
+        assert_eq!(
+            verdict(&mut after, &scope, &identity).await,
+            "interrupted",
+            "{mutation}"
+        );
+        assert_eq!(owner_transfers(root).await, 0);
+        assert_eq!(
+            after.result(json!({"op":"inspect","query":scope})).await["interruptedWhilePaused"],
+            true
+        );
+        after.result(json!({"op":"quit","approved":[]})).await;
+        assert!(after.child.wait().await.unwrap().success());
+        assert!(!server.has_pending_request());
+    }
+}
+
+#[tokio::test]
+async fn paused_checkpoint_recovers_only_a_finished_agent_and_continues_its_result() {
+    for damage in [false, true] {
+        let mut server = mock_chat::Server::start().await;
+        let temp = agent_document(&server, "alpha");
+        let root = temp.path();
+        let mut before = Process::open(root, POLICY, true).await;
+        let (identity, scope) = start(&mut before).await;
+        let request = server.next_for("lead already sent").await;
+        let mut projection = scope.clone();
+        projection["snapshotId"] = identity["snapshotId"].clone();
+        before
+            .result(json!({"op":"controlRun","input":{"scope":projection,
+            "requestId":"pause","action":{"kind":"pauseRun"}}}))
+            .await;
+        submit(request, "Kept result");
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let page = before.result(json!({"op":"inspect","query":scope})).await;
+                assert_eq!(page["paused"], true, "{page}");
+                if page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["value"]["phase"] == "deferred" && a["value"]["physical"] == false)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        settled_pause(&mut before, &scope).await;
+        before.child.kill().await.unwrap();
+        if damage {
+            let mut db = fixture_connection(root).await;
+            let count = sqlx::query("UPDATE engine_argentic_session_checkpoints SET history=x''")
+                .execute(&mut db)
+                .await
+                .unwrap()
+                .rows_affected();
+            assert_eq!(count, 1);
+            db.close().await.unwrap();
+        }
+        let mut after = Process::open(root, POLICY, true).await;
+        assert!(!server.has_pending_request());
+        if damage {
+            assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
+            assert_eq!(owner_transfers(root).await, 0);
+        } else {
+            assert_eq!(
+                after.result(json!({"op":"inspect","query":scope})).await["paused"],
+                true
+            );
+            after
+                .result(json!({"op":"controlRun","input":{"scope":projection,
+                "requestId":"resume","action":{"kind":"resumeRun"}}}))
+                .await;
+            let work = server
+                .next_for("deferred agent result after two waits")
+                .await;
+            let history = work.body["messages"].to_string();
+            for text in [
+                "Review this",
+                "Result accepted.",
+                "Second mission",
+                "Message from first",
+            ] {
+                assert_eq!(history.matches(text).count(), 1, "{history}");
+            }
+            submit(work, "Done");
+            assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
+            assert_eq!(owner_transfers(root).await, 1);
+        }
+        after.result(json!({"op":"quit","approved":[]})).await;
+        assert!(after.child.wait().await.unwrap().success());
+        assert!(!server.has_pending_request());
+        if !damage {
+            replay(root, &identity, 2).await;
+        }
     }
 }

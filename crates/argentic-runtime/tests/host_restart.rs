@@ -262,7 +262,7 @@ async fn stage_pending_tick(database: &Path, identity: &Value) -> String {
         system_start_id: system.into(),
         owner_epoch: epoch,
     };
-    let event_id = "tick-reserved-before-restart";
+    let event_id = "11eb930e-8bab-4a48-8032-67fda6ea1b42";
     let event_json =
         json!({"owner":owner, "eventId":event_id, "nowMs":now, "event":{"kind":"tick"}})
             .to_string();

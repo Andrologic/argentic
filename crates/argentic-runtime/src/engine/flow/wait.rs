@@ -132,6 +132,72 @@ pub(crate) async fn emitted_by_wake(
                     if r == *reference && p == *producer))
 }
 
+/// A result delivered during Pause has no route until ResumeRun. Correlate
+/// that exact continuation with the preceding completed, joined work and
+/// the accepted operator receipt. The adoption replay also rebuilds the
+/// deferred action and route from the original Pause and WorkResult.
+pub(crate) async fn emitted_by_resume(
+    db: &mut sqlx::SqliteConnection,
+    reference: &super::PrepareRef030,
+    producer: &super::Producer030,
+) -> flow_store030::StoreResult<bool> {
+    if reference.route.kind != "normal"
+        || !matches!(producer.kind.as_str(), "agent" | "approval")
+        || reference.activation_id != producer.activation_id
+        || Some(&reference.route.source) != producer.step.as_ref()
+    {
+        return Ok(false);
+    }
+    let id = &reference.identity;
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT o.effect_json, e.event_id, e.event_json, e.receipt_json
+         FROM engine_flow030_outbox o JOIN engine_flow030_events e USING(system_id,invocation_id,event_id)
+         JOIN engine_flow030_events t ON t.system_id=e.system_id AND t.invocation_id=e.invocation_id
+           AND t.rowid < e.rowid AND t.receipt_json IS NOT NULL AND t.diagnostic_json IS NULL
+           AND t.event_json ->> '$.kind.WorkResult.work.activationId'=?4
+           AND t.event_json ->> '$.kind.WorkResult.result.Completed.output_json'=?5
+           AND t.event_json ->> '$.kind.WorkResult.physical.descendants_joined'=1
+           AND t.event_json ->> '$.kind.WorkResult.physical.native_receipt_id'<>''
+         WHERE o.system_id=?1 AND o.invocation_id=?2 AND e.receipt_json IS NOT NULL
+           AND e.event_id LIKE 'operator:%' AND e.diagnostic_json IS NULL
+           AND o.effect_json ->> '$.kind.reference.prepareId'=?3
+           AND EXISTS(SELECT 1 FROM engine_flow030_events p WHERE p.system_id=?1 AND p.invocation_id=?2
+               AND p.rowid<t.rowid AND p.receipt_json IS NOT NULL AND p.diagnostic_json IS NULL
+               AND json_type(p.event_json,'$.kind.Operator.Pause')='object'
+               AND NOT EXISTS(SELECT 1 FROM engine_flow030_events r WHERE r.system_id=?1 AND r.invocation_id=?2
+                   AND r.rowid>p.rowid AND r.rowid<e.rowid AND r.receipt_json IS NOT NULL
+                   AND r.event_json ->> '$.kind.Operator'='ResumeRun'))",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&reference.prepare_id)
+    .bind(&producer.activation_id)
+    .bind(&producer.output_json)
+    .fetch_all(&mut *db)
+    .await?;
+    let [(effect, event_id, raw, receipt)] = rows.as_slice() else {
+        return Ok(false);
+    };
+    let effect: super::FlowEffect030 = serde_json::from_str(effect)?;
+    let receipt: super::FlowReceipt030 = serde_json::from_str(receipt)?;
+    let event = argentic_core::durable_json::value(raw)?;
+    Ok(event_id.strip_prefix("operator:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }) && event["identity"] == serde_json::to_value(id)?
+        && event["eventId"] == *event_id
+        && event["kind"] == serde_json::json!({"Operator":"ResumeRun"})
+        && receipt.event_id == *event_id
+        && receipt.effect_ids.contains(&effect.id)
+        && receipt.revision == effect.revision
+        && reference.revision == effect.revision
+        && effect.identity == *id
+        && matches!(effect.kind, super::FlowEffectKind030::PrepareRoute {reference: r, producer: p}
+                    if r == *reference && p == *producer))
+}
+
 /// A process can die between attesting, preparing and claiming the next
 /// occurrence. Keep those rows immutable and check their actual writers.
 pub(crate) async fn route_owner_matches(

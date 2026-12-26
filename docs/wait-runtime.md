@@ -47,6 +47,26 @@ suspend la progression du graphe et laisse courir le délai. Après
 `resumeRun`, une attente échue peut immédiatement progresser. Un arrêt
 déjà enregistré l’emporte sur le réveil, même à heure identique.
 
+Si une personne répond pendant la pause, l’approbation passe à l’état
+`deferred` après l’enregistrement de sa décision. Une fois la réponse
+acquittée, l’hôte peut restaurer la conversation et la pause après une
+coupure. Il vérifie la décision, son reçu et le journal de l’horloge avant
+de reprendre la main. Il ne présente pas une seconde fois la demande.
+Lorsque la décision mène à une nouvelle attente, son délai commence
+après `resumeRun`, à l’entrée dans l’étape `wait`.
+
+Si l’agent termine pendant la pause, la reprise conserve son résultat
+lorsque le reçu confirme la fin physique de son dernier travail et que
+l’historique complet de sa conversation est disponible. La préparation
+de la route vérifie le reçu du propriétaire qui a effectué le travail.
+
+Une coupure peut laisser l’horloge avec un dernier calcul réservé après
+l’acquittement de la réponse. La vérification publique le signale comme
+inachevé. À la réouverture, l’hôte peut terminer le calcul pur d’un
+acquittement ou d’une observation de l’heure si la réservation correspond
+exactement au journal et à la demande acquittée. Toute autre lacune
+empêche la reprise de ce résultat.
+
 ## Reprendre après une coupure
 
 1. Rouvrez l’hôte avec les mêmes autorisations et la reprise activée.

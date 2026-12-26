@@ -421,7 +421,7 @@ pub(crate) async fn verify_human_path030(
     let plan: FlowPlan030 =
         serde_json::from_str(row.try_get("plan_json").map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    let result = human::verify(&mut db, &state, &plan, "{}")
+    let result = human::verify(&mut db, &state, &plan, "{}", None)
         .await
         .map_err(|e| e.to_string());
     db.close().await.map_err(|e| e.to_string())?;
@@ -441,6 +441,33 @@ pub(crate) async fn restart_history_matches(
             "STORAGE",
             "recovery",
             "Cannot read the retained work journal",
+        )),
+        Err(_) => Ok(false),
+    }
+}
+
+/// A paused Result must prove its human and clock journals as well as work.
+/// Permit only an exact outstanding native acknowledgment or tick for the
+/// adopting broker. Ordinary read-only verification remains strict.
+pub(crate) async fn restart_paused_history_matches(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+    approvals: &BTreeSet<String>,
+) -> crate::persistence::Result<bool> {
+    match verify_with_approval_tail(
+        db,
+        &id.system_start_id,
+        &id.flow_invocation_id,
+        true,
+        Some(approvals),
+    )
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(error) if error.field == "database" => Err(crate::persistence::failure(
+            "STORAGE",
+            "recovery",
+            "Cannot read the retained approval journal",
         )),
         Err(_) => Ok(false),
     }
@@ -489,8 +516,18 @@ async fn verify(
     invocation: &str,
     with_work: bool,
 ) -> Result<human::HumanProjection030> {
+    verify_with_approval_tail(db, system, invocation, with_work, None).await
+}
+
+async fn verify_with_approval_tail(
+    db: &mut SqliteConnection,
+    system: &str,
+    invocation: &str,
+    with_work: bool,
+    approvals: Option<&BTreeSet<String>>,
+) -> Result<human::HumanProjection030> {
     let (state, plan, capture) = verify_flow(db, system, invocation, with_work).await?;
-    human::verify(db, &state, &plan, &capture)
+    human::verify(db, &state, &plan, &capture, approvals)
         .await
         .map_err(|error| {
             // A failed query cannot establish divergence. A successful query

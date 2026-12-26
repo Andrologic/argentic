@@ -21,6 +21,13 @@ pub(crate) async fn wait_source_origin_tx(
         _ => return Ok(None),
     };
     let id = &capture.identity;
+    if kind == "agentWork" {
+        if let Some(origin) =
+            resumed_agent_origin(db, capture, reference, producer, source_json).await?
+        {
+            return Ok(Some(origin));
+        }
+    }
     let history: Option<(String, String)> = sqlx::query_as(
         "SELECT s.owner_epoch,s.generation FROM engine_flow030_route_source_attestations s
          JOIN engine_flow030_previous_owners o USING(system_id,invocation_id,owner_epoch,generation)
@@ -48,4 +55,71 @@ pub(crate) async fn wait_source_origin_tx(
         },
         generation,
     )))
+}
+
+/// A completed agent can be checkpointed while its result is deferred.
+/// The previous owner admitted the work, but the new owner prepares its
+/// first route. verify_accepted_work still checks the exact physical receipt,
+/// submitted output, agent and instructions against this original writer.
+async fn resumed_agent_origin(
+    db: &mut SqliteConnection,
+    capture: &StartCapture030,
+    reference: &PrepareRef030,
+    producer: &Producer030,
+    source_json: &str,
+) -> Verified<Option<(EngineOwner, String)>> {
+    use crate::engine::flow::wait::{emitted_by_resume, emitted_by_wake};
+    let id = &capture.identity;
+    let capture_sha = sha(&serde_json::to_vec(capture)?);
+    let prior: Option<(String, String)> = sqlx::query_as(
+        "SELECT w.owner_epoch,w.generation FROM engine_flow030_work_admissions w
+         JOIN engine_flow030_previous_owners o USING(system_id,invocation_id,owner_epoch,generation)
+         WHERE w.system_id=? AND w.invocation_id=? AND w.activation_id=? AND w.capture_sha256=?",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&producer.activation_id)
+    .bind(&capture_sha)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((owner_epoch, generation)) = prior else {
+        return Ok(None);
+    };
+    let origin = (
+        EngineOwner {
+            system_start_id: id.system_start_id.clone(),
+            owner_epoch,
+        },
+        generation,
+    );
+    if emitted_by_resume(db, reference, producer).await? {
+        return Ok(Some(origin));
+    }
+    if !emitted_by_wake(db, reference, producer).await? {
+        return Ok(None);
+    }
+    // A wait following ResumeRun must carry exactly the previously attested
+    // producer and source, even if the wait also crossed another restart.
+    let resumed: Vec<String> = sqlx::query_scalar(
+        "SELECT p.reference_json FROM engine_flow030_route_source_attestations s
+         JOIN engine_flow030_preparations p USING(system_id,invocation_id,prepare_id,owner_epoch,generation,source_json,producer_json)
+         JOIN engine_flow030_outbox e ON e.system_id=s.system_id AND e.invocation_id=s.invocation_id
+            AND e.effect_id=s.preparation_effect_id AND e.event_id LIKE 'operator:%' AND e.status='settled'
+         WHERE s.system_id=? AND s.invocation_id=? AND s.receipt_kind='agentWork'
+           AND s.producer_json=? AND s.source_json=? AND s.capture_sha256=?",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(serde_json::to_string(producer)?)
+    .bind(source_json)
+    .bind(&capture_sha)
+    .fetch_all(&mut *db)
+    .await?;
+    if let [previous] = resumed.as_slice() {
+        let reference: PrepareRef030 = serde_json::from_str(previous)?;
+        if reference.identity == *id && emitted_by_resume(db, &reference, producer).await? {
+            return Ok(Some(origin));
+        }
+    }
+    Ok(None)
 }

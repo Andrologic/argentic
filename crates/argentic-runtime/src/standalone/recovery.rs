@@ -9,8 +9,9 @@ use crate::{
         dto::{EngineContext, EngineOwner, EngineWork},
         failure,
         flow030::{
-            number, Activation030, FlowEffect030, FlowEffectKind030, FlowPlan030, FlowReceipt030,
-            FlowState030, Instance030, Step030, WorkRef030, WorkResultRecord030,
+            number, Activation030, DeferredOperator030, FlowEffect030, FlowEffectKind030,
+            FlowPlan030, FlowReceipt030, FlowState030, Instance030, Step030, WorkRef030,
+            WorkResultRecord030,
         },
         flow_store030::{event_record_tx, retained_event_matches, StoreError030},
         start030::StartCapture030,
@@ -19,7 +20,10 @@ use crate::{
 };
 use serde_json::{json, Value};
 use sqlx::{Row, SqliteConnection};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 impl Host {
     /// Do not fence a sleeping run simply because the executable was
@@ -141,6 +145,7 @@ impl Host {
         state: &FlowState030,
         approvals: &BTreeMap<String, String>,
     ) -> Result<Option<Executors030>> {
+        let mut deferred = PausedResults::default();
         if capture.versions.contract == argentic_core::AGSDL_070 {
             let Ok(plan) = serde_json::from_str::<FlowPlan030>(&capture.compiled_plan_json) else {
                 return Ok(None);
@@ -149,17 +154,32 @@ impl Host {
             if self.qualify_wait_agents(&document, &plan.steps).is_err() {
                 return Ok(None);
             }
+            if state.paused {
+                let Some(results) = paused_results(db, state, &plan).await? else {
+                    return Ok(None);
+                };
+                deferred = results;
+            }
         }
-        let checkpoint = match approval_checkpoint(db, capture, state, approvals).await {
+        let checkpoint = match approval_checkpoint(db, capture, state, approvals, &deferred).await {
             Ok(checkpoint) => checkpoint,
             Err(error) if error.code == "STORAGE" => return Err(error),
             Err(_) => return Ok(None),
         };
         // Even an approval before the first handoff depends on the captured entry.
         // Preserve storage errors from the eligibility queries before replay.
-        if !crate::persistence::replay_verify030::restart_history_matches(db, &state.identity)
+        let verified = if deferred.is_empty() {
+            crate::persistence::replay_verify030::restart_history_matches(db, &state.identity)
+                .await?
+        } else {
+            crate::persistence::replay_verify030::restart_paused_history_matches(
+                db,
+                &state.identity,
+                &deferred.approvals,
+            )
             .await?
-        {
+        };
+        if !verified {
             return Ok(None);
         }
         let prepared = self
@@ -191,6 +211,104 @@ impl Host {
     }
 }
 
+#[derive(Default)]
+struct PausedResults {
+    approvals: BTreeSet<String>,
+    agent: Option<String>,
+}
+
+impl PausedResults {
+    fn is_empty(&self) -> bool {
+        self.approvals.is_empty() && self.agent.is_none()
+    }
+}
+
+/// A pause defers routing even after physical work has ended. Only one
+/// checkpointed agent result can be the idle conversation's last work.
+async fn paused_results(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    plan: &FlowPlan030,
+) -> Result<Option<PausedResults>> {
+    let mut results = PausedResults::default();
+    for action in &state.operator_deferred {
+        let DeferredOperator030::Result {
+            activation_id,
+            origin_event_id,
+        } = action
+        else {
+            continue;
+        };
+        let Some(a) = state.activations.iter().find(|a| a.id == *activation_id) else {
+            return Ok(None);
+        };
+        if a.phase != "deferred"
+            || a.physical
+            || a.stop_effect_id.is_some()
+            || a.start_effect_id.is_none()
+            || a.result.is_none()
+            || state.operator_holds.contains_key(&a.id)
+        {
+            return Ok(None);
+        }
+        if a.agent.is_some() {
+            if origin_event_id.is_some()
+                || !matches!(a.result, Some(WorkResultRecord030::Completed { .. }))
+                || results.agent.replace(a.id.clone()).is_some()
+            {
+                return Ok(None);
+            }
+        } else if plan
+            .steps
+            .iter()
+            .any(|step| Some(&step.address) == a.step.as_ref() && step.r#type == "approval")
+        {
+            let Some(request) = acknowledged_approval(db, state, a).await? else {
+                return Ok(None);
+            };
+            results.approvals.insert(request);
+        }
+    }
+    Ok(Some(results))
+}
+
+/// During Pause the native approval result can already be acknowledged
+/// while its route is still deferred. Correlate that terminal event with
+/// the exact request. Never recreate the waiter or acknowledge it again.
+async fn acknowledged_approval(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    activation: &Activation030,
+) -> Result<Option<String>> {
+    if activation.instance_id.is_some() {
+        return Ok(None);
+    }
+    let requests: Vec<String> = sqlx::query_scalar(
+        "SELECT r.request_id FROM engine_flow030_human_requests r
+         JOIN engine_flow030_human_resolution_proofs p USING(system_id,invocation_id,request_id)
+         JOIN engine_flow030_events e ON e.system_id=r.system_id AND e.invocation_id=r.invocation_id
+           AND e.event_id='human:' || r.request_id || ':terminal'
+         WHERE r.system_id=? AND r.invocation_id=? AND r.kind='approval' AND r.work_ids_json=?
+           AND r.delivery='acknowledged' AND p.resolution_json=r.resolution_json
+           AND e.receipt_json IS NOT NULL AND e.diagnostic_json IS NULL
+           AND e.event_json ->> '$.kind.WorkResult.work.activationId'=?
+           AND e.event_json ->> '$.kind.WorkResult.work.startEffectId'=?
+           AND e.event_json ->> '$.kind.WorkResult.physical.native_receipt_id'=r.request_id
+           AND e.event_json ->> '$.kind.WorkResult.physical.descendants_joined'=1",
+    )
+    .bind(&state.identity.system_start_id)
+    .bind(&state.identity.flow_invocation_id)
+    .bind(json!([activation.id]).to_string())
+    .bind(&activation.id)
+    .bind(&activation.start_effect_id)
+    .fetch_all(&mut *db)
+    .await?;
+    Ok(match requests.as_slice() {
+        [request] => Some(request.clone()),
+        _ => None,
+    })
+}
+
 // Called inside the same transaction that will transfer ownership.
 // Every Argentic handoff shares the run allowance. Only a single serial instance
 // can prove that its last idle snapshot covers every request.
@@ -199,6 +317,7 @@ async fn approval_checkpoint(
     capture: &StartCapture030,
     state: &FlowState030,
     approvals: &BTreeMap<String, String>,
+    deferred: &PausedResults,
 ) -> Result<Option<RestartCheckpoint>> {
     let id = &state.identity;
     let handoffs: Vec<Option<String>> = sqlx::query_scalar(
@@ -223,7 +342,11 @@ async fn approval_checkpoint(
         return Err(unavailable());
     }
     if handoffs.is_empty() {
-        return Ok(None);
+        return if deferred.agent.is_none() {
+            Ok(None)
+        } else {
+            Err(unavailable())
+        };
     }
     let document = argentic_core::durable_json::value(&capture.authored_source)?;
     let mut agent = None;
@@ -247,7 +370,8 @@ async fn approval_checkpoint(
             && !approvals.contains_key(&a.id)
     };
     let continuing = capture.versions.contract == argentic_core::AGSDL_070
-        && (state.preparations.iter().any(|p| p.status == "pending")
+        && (!deferred.is_empty()
+            || state.preparations.iter().any(|p| p.status == "pending")
             || state.activations.iter().any(&pending));
     if (approvals.is_empty() && state.waits.is_empty() && !continuing)
         || state
@@ -281,6 +405,7 @@ async fn approval_checkpoint(
     };
     if !consistent
         || works.len() != handoffs.len()
+        || deferred.agent.as_ref().is_some_and(|id| *id != latest.id)
         || session.id != instance
         || session.agent != *agent
         || session.selector == Instance030::New
@@ -301,7 +426,7 @@ async fn approval_checkpoint(
         if work.agent.as_ref() != Some(agent)
             || work.instance_id != latest.instance_id
             || work.selector.as_ref() != Some(&session.selector)
-            || work.phase != "done"
+            || (work.phase != "done" && deferred.agent.as_ref() != Some(&work.id))
             || work.physical
             || work.stop_effect_id.is_some()
         {
@@ -585,7 +710,14 @@ mod waits {
         approval_crash("effect.handoff.commit", true).await;
     }
 
-    async fn approval_crash(point: &'static str, legacy_uncertain: bool) {
+    #[tokio::test]
+    async fn paused_approval_settles_only_an_exact_pending_clock_ack() {
+        for damaged in [false, true] {
+            approval_crash("clock.reserved", damaged).await;
+        }
+    }
+
+    async fn approval_crash(point: &'static str, damaged: bool) {
         use crate::persistence::{dto::EngineEntry, public030::HumanScope030};
         use crate::standalone::HumanSubmission;
         use std::time::Duration;
@@ -664,6 +796,84 @@ mod waits {
         .await
         .unwrap();
         let runtime = host.engine.flow030();
+        if point == "clock.reserved" {
+            let query: crate::api::RuntimeProjectionQuery030 = serde_json::from_value(
+                json!({"systemStartId":id.system_start_id,"source":scope.source}),
+            )
+            .unwrap();
+            let pause = serde_json::from_value(json!({"scope":{"systemStartId":id.system_start_id,
+                "snapshotId":id.snapshot_id,"source":scope.source},
+                "requestId":"pause","action":{"kind":"pauseRun"}}))
+            .unwrap();
+            host.control_run(pause).await.unwrap();
+            let gap = runtime.install_nth_operator_test_hook(point, 2);
+            let request = root.id.clone();
+            host.submit_person(submit(root, "first")).await.unwrap();
+            timeout(Duration::from_secs(10), gap.reached())
+                .await
+                .unwrap();
+            let retained: String = sqlx::query_scalar(
+                "SELECT ticket_json FROM engine_flow030_clock_events WHERE output_json IS NULL",
+            )
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+            let mut ticket: crate::agsdl_host_clock030::HostClockInput030 =
+                serde_json::from_str(&retained).unwrap();
+            let mut event: Value = serde_json::from_str(&ticket.event_json).unwrap();
+            assert_eq!(event["event"], json!({"kind":"ack","requestId":request}));
+            assert_eq!(
+                host.verify(&query).await.unwrap().status,
+                crate::standalone::ReplayStatus::Unsettled
+            );
+            runtime
+                .supervisors
+                .crash_operator_fixture(&id.system_start_id)
+                .await;
+            if damaged {
+                // Preserve both identifiers and the request. An extended ack
+                // still cannot have been emitted by the native broker.
+                event["event"]["extra"] = json!(true);
+                ticket.event_json = event.to_string();
+                let mut tx = host.pool.begin().await.unwrap();
+                sqlx::query("DROP TRIGGER engine_flow030_clock_ticket_immutable")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                let changed = sqlx::query(
+                    "UPDATE engine_flow030_clock_events SET ticket_json=? WHERE ticket_json=? AND output_json IS NULL")
+                    .bind(serde_json::to_string(&ticket).unwrap()).bind(&retained)
+                    .execute(&mut *tx).await.unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+                sqlx::query(
+                    "CREATE TRIGGER engine_flow030_clock_ticket_immutable BEFORE UPDATE OF ticket_json ON engine_flow030_clock_events\nBEGIN SELECT RAISE(ABORT,'immutable clock ticket'); END"
+                ).execute(&mut *tx).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+            host.pool.close().await;
+            drop(host);
+            let after = open().await.unwrap();
+            assert_eq!(after.runs().await.unwrap()[0].interrupted, damaged);
+            let owners: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
+                    .fetch_one(&after.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(owners, i64::from(!damaged));
+            if !damaged {
+                let committed: bool = sqlx::query_scalar(
+                    "SELECT output_json IS NOT NULL FROM engine_flow030_clock_events WHERE ticket_json=?")
+                    .bind(retained).fetch_one(&after.pool).await.unwrap();
+                assert!(committed);
+                assert_eq!(
+                    after.verify(&query).await.unwrap().status,
+                    crate::standalone::ReplayStatus::Consistent
+                );
+                assert!(after.projection(query, None).await.unwrap().paused);
+            }
+            after.drain_on_disconnect().await.unwrap();
+            return;
+        }
         let gap = runtime.install_operator_test_hook(point);
         host.submit_person(submit(root, "first")).await.unwrap();
         timeout(Duration::from_secs(10), gap.reached())
@@ -696,7 +906,7 @@ mod waits {
             .cancel_owned(&format!("flow030:{}:{effect}", id.system_start_id))
             .await
             .unwrap();
-        if legacy_uncertain {
+        if damaged {
             // Simulate the durable intermediate state written by a two-commit
             // host. No evidence proves whether the claim reached its owner.
             let changed = sqlx::query(
@@ -708,7 +918,7 @@ mod waits {
         drop(host);
 
         let after = open().await.unwrap();
-        if legacy_uncertain {
+        if damaged {
             assert!(after.runs().await.unwrap()[0].interrupted);
             assert_eq!(after.humans(scope.clone(), None).await.unwrap().total, "1");
             after.shutdown(&[]).await.unwrap();
