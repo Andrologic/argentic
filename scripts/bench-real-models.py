@@ -848,7 +848,7 @@ class RunError(Exception):
     pass
 
 
-def argentic(args, case, directory, repo, port, log, deadline, runner, repetition, stopped):
+def argentic(args, case, directory, repo, port, log, deadline, runner, repetition, stopped, *, differential=False):
     grants = {os.path.relpath(root, repo): "read" for root, _ in input_mounts(case, repo)}
     permissions = {"preset": "workspace", "directories": grants} if grants else "workspace"
     agent = {"harness": "argentic", "model": {"name": f"local/{args.model}"},
@@ -927,6 +927,13 @@ def argentic(args, case, directory, repo, port, log, deadline, runner, repetitio
                              "entry": {"deliveryId": "entry", "messageJson": "{}"}})["result"]
             identity = start["receipt"]["identity"]["systemStartId"]
             state = poll_run(data / "engine.sqlite", deadline, stopped)
+            if differential and state["verdict"] == "succeeded":
+                from real_model_observations import controller_events
+                activation, = state["activations"]
+                public = receive({"op": "response", "systemStartId": identity,
+                                  "activationId": activation["id"]})["result"]["response"]
+                check_public_response(public, activation["result"]["outputJson"],
+                                      controller_events(data / "engine.sqlite"))
             try:
                 receive({"op": "quit", "approved": [identity]})
             except (TimeoutError, RunError, BrokenPipeError):
@@ -1205,7 +1212,21 @@ def input_error(args, case, runner, directory, repo):
     return state if state in ("missing_input", "changed_input") else "unconfirmed_input"
 
 
-def observe_run(args, case, runner, repetition, api_key):
+def check_public_response(public, output, events):
+    """Compare the public accepted turn with the independently reconstructed delivery."""
+    from real_model_observations import delivery
+
+    if isinstance(output, str):
+        output = json.loads(output)
+    details, final, _, _ = delivery(events, output, True)
+    finished_by = "submit" if details["finished_by"] == "submit" else "turnEnded"
+    if (public is None or public["finishedBy"] != finished_by
+            or public["text"] != (final or None)
+            or {key: json.loads(raw) for key, raw in public["results"].items()} != output["results"]):
+        raise ValueError("Host response disagrees with the accepted turn")
+
+
+def observe_run(args, case, runner, repetition, api_key, *, differential=False):
     from real_model_observations import ToolObservations, observations
     from real_model_usage import request_metrics, request_usage
 
@@ -1241,7 +1262,8 @@ def observe_run(args, case, runner, repetition, api_key):
                     status, result = codex(args, case, directory, repo, log, deadline, gateway.stopped)
                 else:
                     status, result = argentic(args, case, directory, repo, gateway.server_port,
-                                              log, deadline, runner, repetition, gateway.stopped)
+                                              log, deadline, runner, repetition, gateway.stopped,
+                                              differential=differential)
             except (TimeoutError, subprocess.TimeoutExpired):
                 error = "timeout"
             except (RunError, OSError, ValueError, KeyError) as failure:
@@ -1675,6 +1697,22 @@ def check_accepted_answer():
         assert score(journal=journal) == (None, [])
     assert score(delivered=output | {"results": {}}) == (None, [])
     assert score(external=True) == score(complete=False) == (None, [])
+
+    public = {"finishedBy": "submit", "text": "x\ny", "results": {"report": json.dumps("wrong")}}
+    check_public_response(public, json.dumps(output), events)
+    for mismatch in (None, public | {"text": output["text"]}, public | {"results": {}},
+                     public | {"finishedBy": "turnEnded"}):
+        try:
+            check_public_response(mismatch, output, events)
+        except ValueError:
+            continue
+        raise AssertionError("accepted a public response that differs from journal delivery")
+    silent = {"text": "", "resultsJson": "{}"}
+    check_public_response({"finishedBy": "turnEnded", "text": None, "results": {}},
+                          {"text": "", "results": {}}, [
+        ({"kind": "turnEnded", "turnId": "turn-1"}, {"kind": "accepted", "output": silent}),
+        ({"kind": "physicalEnded"}, {"kind": "finished", "outcome": "success", "output": silent}),
+    ])
 
 
 def check_bench():
@@ -2132,7 +2170,7 @@ def check_host(args):
         server.probe = None
         server.requests = []
         args.port = server.server_port
-        row = observe_run(args, case, "argentic", 1, None)
+        row = observe_run(args, case, "argentic", 1, None, differential=True)
     if not row["success"]:
         raise SystemExit(f"Argentic fake-provider smoke failed: {json.dumps(row)}")
     assert len(server.requests) == 1

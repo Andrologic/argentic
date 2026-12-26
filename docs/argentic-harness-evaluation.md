@@ -351,10 +351,21 @@ utilisent le même calcul de réussite et la même commande de synthèse.
 
 Avec `--argentic-host`, le banc lance aussi le vrai binaire contre des serveurs HTTP
 locaux simulant Chat Completions, Anthropic Messages et OpenAI Responses.
+Le contrôle Chat compare la réponse de la commande `response` au tour
+accepté reconstruit depuis le journal, y compris le mode de fin et les
+résultats JSON décodés.
 Pour Messages et Responses, le test passe par la commande de campagne. Il
 vérifie la soumission par fragments, les compteurs d’entrée et de sortie,
 l’arrêt à 129 jetons de sortie pour une limite de 128 et l’arrêt en cas de
 compteur de sortie manquant. Ces essais fonctionnent sans modèle chargé.
+
+La synthèse des essais valides distingue le dernier appel du vérificateur,
+la preuve observée et l’actualité du reçu. Une relecture `shell_output`
+valide conserve la preuve de la commande initiale. Pour la forme
+`python3 verify.py; echo $?`, le champ `verification.diagnostics` peut
+indiquer le statut affiché dans une sortie complète. La commande reste
+classée `compound`. Les régressions Python se lancent hors ligne avec
+`python3 -B -m unittest discover -s scripts -p 'test_*.py'`.
 
 En CI, les suites complètes Linux ARM64 et x86-64 exécutent les vingt vérificateurs avec
 Rust 1.97.1 et pytest 8.4.2, puis contrôle le relais et le binaire avec

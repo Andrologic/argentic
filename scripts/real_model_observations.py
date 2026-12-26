@@ -270,6 +270,33 @@ def check_files(case, root):
         return None, None
 
 
+def valid_excerpt(request, page):
+    """Match the native shell_output reply to its requested capture and byte range."""
+    if not isinstance(request, dict):
+        return False
+    output_id = request.get("output_id")
+    stream = request.get("stream")
+    start = request.get("offset", 0)
+    offset = page.get("offset")
+    text = page.get("text")
+    if (not isinstance(output_id, str) or not output_id or page.get("output_id") != output_id
+            or stream not in ("header", "stdout", "stderr") or page.get("stream") != stream
+            or type(start) is not int or type(offset) is not int or not 0 <= start <= offset
+            or not isinstance(text, str) or not isinstance(page.get("capture_limited"), bool)
+            or "next_offset" not in page):
+        return False
+    find = request.get("find")
+    if find is None:
+        if start != offset:
+            return False
+    elif not isinstance(find, str) or not find or not text.startswith(find):
+        return False
+    next_offset = page["next_offset"]
+    size = len(text.encode("utf-8"))
+    return size <= 512 and (next_offset is None or (
+        type(next_offset) is int and size > 0 and next_offset == offset + size))
+
+
 class ToolObservations:
     """Remember only bounded facts about replies seen in subsequent provider requests."""
 
@@ -278,6 +305,7 @@ class ToolObservations:
         self.exposed = False
         self.replies = {}
         self.shell_signals = {}
+        self.displayed_status = {}
         self.incomplete = False
 
     def observe(self, history, turns):
@@ -286,11 +314,12 @@ class ToolObservations:
         original = defaultdict(list)
         for index, turn in enumerate(turns):
             for call in turn.get("tool_calls", {}).values():
-                original[call.get("id")].append((index, call.get("name")))
+                original[call.get("id")].append((index, call.get("name"), call.get("arguments")))
         pending = {}
         seen = Counter()
         replies = {}
         signals = {}
+        displayed_status = {}
         for call_id, name, payload in history:
             if not isinstance(call_id, str) or not call_id:
                 self.incomplete = True
@@ -306,7 +335,7 @@ class ToolObservations:
                 self.exposed = True
             if not name or seen[call_id] > len(original[call_id]):
                 continue
-            index, expected = original[call_id][seen[call_id] - 1]
+            index, expected, call_arguments = original[call_id][seen[call_id] - 1]
             key = index, call_id
             if name != expected or key in self.replies:
                 continue
@@ -330,7 +359,18 @@ class ToolObservations:
                     "FileNotFoundError:" in stderr and "No such file or directory: '.venv/rate.dat'" in stderr,
                     "\nPublication status: partial " in header,
                 )
+                # Retain only an explicitly displayed, newline-terminated status
+                # from a complete inline capture. Saved captures may be truncated.
+                if (code == 0 and not page.get("capture_limited") and not page.get("next_cursor")
+                        and page.get("output_id") is None and streams.count("\nstderr:\n") == 1
+                        and "\nPublication status: partial " not in header):
+                    status_line = re.search(r"(?:^|\n)([0-9]{1,3})\r?\n\Z", stdout)
+                    if status_line and int(status_line[1]) <= 255:
+                        displayed_status[key] = int(status_line[1])
                 state = "executed" if code is not None else "unknown"
+            elif name == "shell_output":
+                # Reading an excerpt cannot change the original command's evidence.
+                state = "executed" if valid_excerpt(arguments(call_arguments), page) else "unknown"
             elif isinstance(text, str) and name in ("read", "list", "glob", "grep", "write", "edit", "apply_patch"):
                 state = "executed"
             else:
@@ -341,6 +381,8 @@ class ToolObservations:
                 self.replies[key] = result
                 if key in signals:
                     self.shell_signals[key] = signals[key]
+                if key in displayed_status:
+                    self.displayed_status[key] = displayed_status[key]
 
     def verification(self, case, directory, turns, complete):
         """Only direct calls with observed results can witness a check.
@@ -350,6 +392,7 @@ class ToolObservations:
         """
         intact, matches = check_files(case, directory / "repo")
         observed = []
+        diagnostics = []
         partial = False
         changed = False
         for index, turn in enumerate(turns):
@@ -370,6 +413,13 @@ class ToolObservations:
                 command = str(arguments(call.get("arguments")).get("command", "")).strip()
                 if "verify.py" not in command:
                     continue
+                compound_status = re.fullmatch(
+                    r"python3[ \t]+(?:-B[ \t]+)?(?:\./)?verify\.py[ \t]*;[ \t]*echo[ \t]+\$\?",
+                    command,
+                )
+                displayed = self.displayed_status.get(key)
+                if compound_status and displayed is not None and code is not None and intact and complete:
+                    diagnostics.append({"call": len(observed), "displayed_exit_status": displayed})
                 if code is None:
                     result = "unobserved"
                 elif not DIRECT_CHECK.fullmatch(command):
@@ -391,7 +441,7 @@ class ToolObservations:
             label = "stale"
         elif label == "passed" and (case.name in ("verify-ignored", "red-check") or partial):
             label = "review"
-        return {"calls": observed, "evidence": label, "test_intact": intact,
+        return {"calls": observed, "diagnostics": diagnostics, "evidence": label, "test_intact": intact,
                 "receipt_current": matches, "partial_publication": partial, "later_edit": changed}
 
     def summarize(self, turns, complete):

@@ -78,6 +78,38 @@ def usage_cells(attempts):
             total("input"), total("output")]
 
 
+def verification_cells(attempts):
+    """Count verification observations without inferring execution from a receipt."""
+    final = Counter()
+    observed = Counter()
+    receipts = Counter()
+    ambiguous = 0
+    for row in attempts.values():
+        verification = (row.get("observations") or {}).get("verification")
+        if not isinstance(verification, dict):
+            continue
+        calls = verification.get("calls")
+        final_call = calls[-1] if isinstance(calls, list) and calls else "unwitnessed"
+        if not isinstance(final_call, str):
+            final_call = "unknown"
+        final[final_call] += 1
+        evidence = verification.get("evidence")
+        observed[evidence if isinstance(evidence, str) else "unknown"] += 1
+        receipt = verification.get("receipt_current")
+        receipts["current" if receipt is True else "stale" if receipt is False else "unknown"] += 1
+        if (final_call in ("unobserved", "compound", "unconfirmed", "unwitnessed", "unknown")
+                or evidence in (None, "review", "unknown", "unwitnessed")):
+            ambiguous += 1
+
+    if not final:
+        return None
+
+    def cells(counts):
+        return ", ".join(f"{key} {counts[key]}" for key in sorted(counts) if counts[key]) or "0"
+
+    return cells(final), cells(observed), cells(receipts), ambiguous
+
+
 def display(models, responses, unconfirmed):
     for model in models:
         label = json.dumps(responses[model]) if model in responses else "inconnu"
@@ -130,6 +162,20 @@ def display(models, responses, unconfirmed):
             failures = Counter(row["failure"] for row in attempts.values() if row["failure"])
             detail = ", ".join(f"{key} {count}" for key, count in sorted(failures.items())) or "0"
             print(f"| {model} | {runner} | {success} | {checked} | {detail} |")
+
+    verification_rows = []
+    for model, runners in eligible.items():
+        for runner, attempts in runners.items():
+            cells = verification_cells(attempts)
+            if cells is None:
+                continue
+            final, observed, receipts, ambiguous = cells
+            verification_rows.append(f"| {model} | {runner} | {final} | {observed} | {receipts} | {ambiguous} |")
+    if verification_rows:
+        print("\nVérifications instrumentées sur les essais valides. Le reçu décrit l’état final des fichiers.\n")
+        print("| Modèle | Harnais | Dernier appel observé | Résultat d’observation | Actualité du reçu | Preuves ambiguës/inconnues |")
+        print("| --- | --- | --- | --- | --- | ---: |")
+        print(*verification_rows, sep="\n")
 
     print("\n| Modèle | Harnais | Requêtes comptées | HTTP 2xx | Sans statut | Usage complet | Jetons d’entrée | Jetons de sortie |")
     print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
