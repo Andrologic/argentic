@@ -94,6 +94,19 @@ fn parse<T: DeserializeOwned>(field: &str, raw: &str) -> Result<T> {
     })
 }
 
+// The event and receipt columns are constrained to valid JSON. Preserve
+// a storage failure for retry, even on an earlier operator event unrelated
+// to the checkpoint. A readable event of the wrong shape is a divergence.
+fn parse_event_column<T: DeserializeOwned>(field: &str, raw: &str) -> Result<T> {
+    parse(field, raw).map_err(|error| {
+        if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err() {
+            storage("Unreadable flow event or receipt")
+        } else {
+            error
+        }
+    })
+}
+
 // Equality is typed. JSON is used only to locate and describe the first difference.
 fn equal<T: PartialEq + Serialize>(field: &str, expected: &T, stored: &T) -> Result<()> {
     if expected == stored {
@@ -852,10 +865,10 @@ async fn verify_flow(
             let receipt: Option<String> = row.try_get("receipt_json").map_err(storage)?;
             let accepted = receipt
                 .as_deref()
-                .map(|raw| parse::<FlowReceipt030>("event.receipt", raw))
+                .map(|raw| parse_event_column::<FlowReceipt030>("event.receipt", raw))
                 .transpose()?;
             let raw: &str = row.try_get("event_json").map_err(storage)?;
-            let event = parse::<ReadEvent>("event", raw)?.0;
+            let event = parse_event_column::<ReadEvent>("event", raw)?.0;
             equal("event.id", &event_id, &event.event_id)?;
             if blocked
                 && !matches!(&event.kind, FlowEventKind030::Stop)

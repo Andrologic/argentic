@@ -247,6 +247,40 @@ async fn compact_event_records_commit_with_state_receipt_and_outbox() {
     assert_eq!(view.state.events.len(), INLINE_EVENT_RECORDS + 1);
     assert_eq!(view.events.len(), INLINE_EVENT_RECORDS + 1);
     commit(&mut db).await;
+    for (replacement, unreadable) in [("{", true), ("{}", false)] {
+        begin(&mut db).await;
+        sqlx::raw_sql(
+            "DROP TRIGGER engine_flow030_event_record_v1_immutable;
+             PRAGMA ignore_check_constraints=ON;",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE engine_flow030_event_records_v1 SET receipt_json=? WHERE event_id='enter'",
+        )
+        .bind(replacement)
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let state = read_state_tx(&mut db, &owner(), &identity()).await.unwrap();
+        for result in [
+            accepted_event_tx(&mut db, &state, "enter")
+                .await
+                .map(|_| ()),
+            read_tx(&mut db, &owner(), &identity()).await.map(|_| ()),
+        ] {
+            if unreadable {
+                assert!(matches!(result, Err(StoreError030::Sql(_))));
+            } else {
+                assert!(matches!(result, Err(StoreError030::Conflict)));
+            }
+        }
+        sqlx::raw_sql("ROLLBACK; PRAGMA ignore_check_constraints=OFF;")
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
     sqlx::query(
         "UPDATE engine_flow030_events SET event_json=event_json || ' ' WHERE event_id='enter'",
     )

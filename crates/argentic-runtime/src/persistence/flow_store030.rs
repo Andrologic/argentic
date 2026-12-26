@@ -301,9 +301,17 @@ pub(crate) async fn event_record_tx(
 fn verified_delta(row: &SqliteRow) -> StoreResult<EventRecord030> {
     let raw: String = row.try_get("event_json")?;
     let receipt: &str = row.try_get("receipt_json")?;
-    if event_digest(&raw) != row.try_get::<&str, _>("event_sha256")?
-        || Some(receipt) != row.try_get::<Option<&str>, _>("journal_receipt")?
-    {
+    let journal = row.try_get::<Option<&str>, _>("journal_receipt")?;
+    if event_digest(&raw) != row.try_get::<&str, _>("event_sha256")? || Some(receipt) != journal {
+        // Check syntax only on a mismatch. A broken storage constraint
+        // on either copy must not look like two readable conflicting proofs.
+        for value in [Some(raw.as_str()), Some(receipt), journal]
+            .into_iter()
+            .flatten()
+        {
+            serde_json::from_str::<serde::de::IgnoredAny>(value)
+                .map_err(|error| sqlx::Error::Decode(error.into()))?;
+        }
         return Err(StoreError030::Conflict);
     }
     Ok(EventRecord030 {

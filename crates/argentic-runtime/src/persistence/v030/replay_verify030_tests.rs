@@ -1047,6 +1047,36 @@ async fn reader_keeps_wal_events_and_never_writes_database() {
 }
 
 #[tokio::test]
+async fn unreadable_flow_columns_remain_retryable_but_valid_conflicts_do_not() {
+    for update in [
+        "UPDATE engine_flow030_events SET event_json=?",
+        "UPDATE engine_flow030_events SET receipt_json=?",
+    ] {
+        let (_directory, path, event) = fixture().await;
+        let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path))
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints=ON")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        for value in ["{", "{}"] {
+            sqlx::query(update)
+                .bind(value)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            let result = restart_history_matches(&mut db, &event.identity).await;
+            if value == "{" {
+                assert_eq!(result.unwrap_err().code, "STORAGE");
+            } else {
+                assert!(!result.unwrap());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn unexpected_sqlite_storage_types_return_negative_json() {
     for mutation in [
         "DROP TRIGGER engine_flow030_capture_immutable; UPDATE engine_flow030_runs SET snapshot_id=cast(snapshot_id AS BLOB)",
