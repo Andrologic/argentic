@@ -1,0 +1,16 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-unused-body-entry",
+  "agents": {},
+  "compositions": {
+    "c": {
+      "entry": "delay",
+      "steps": {"delay": {"type": "wait", "durationMs": 1, "next": {"output": "done"}}},
+      "outputs": ["done"]
+    }
+  },
+  "flow": {
+    "entry": "start",
+    "steps": {"start": {"type": "call", "command": "prepare", "next": []}}
+  }
+}

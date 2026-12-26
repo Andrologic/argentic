@@ -1,4 +1,4 @@
-//! Pure AgSDL 0.3 flow reducer. The transaction host owns authentication, durable
+//! Pure AgSDL flow reducer. The transaction host owns authentication, durable
 //! event identity, physical-effect claims and atomic persistence of this transition.
 //! This module never executes an effect or accepts a model-selected destination.
 #[path = "flow_number.rs"]
@@ -9,7 +9,7 @@ mod types;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 pub use types::*;
 
 // The captured plan selects the reducer rule during execution and replay.
@@ -119,7 +119,18 @@ pub fn reduce(
     state: &FlowState030,
     event: &FlowEvent030,
 ) -> Result<FlowTransition030> {
-    reduce_state(plan, Cow::Borrowed(state), event, true)
+    reduce_state(plan, Cow::Borrowed(state), event, true, None)
+}
+
+/// Reduce with the transaction's UTC wall time in milliseconds. This sample
+/// enters the receipt only when the transition actually admits a wait.
+pub fn reduce_at(
+    plan: &FlowPlan030,
+    state: &FlowState030,
+    event: &FlowEvent030,
+    now_ms: u64,
+) -> Result<FlowTransition030> {
+    reduce_state(plan, Cow::Borrowed(state), event, true, Some(now_ms))
 }
 
 /// Reduce a projection that the transaction loaded exclusively for this event.
@@ -129,7 +140,17 @@ pub fn reduce_owned(
     state: FlowState030,
     event: &FlowEvent030,
 ) -> Result<FlowTransition030> {
-    reduce_state(plan, Cow::Owned(state), event, true)
+    reduce_state(plan, Cow::Owned(state), event, true, None)
+}
+
+/// Owned variant of [`reduce_at`], including deterministic replay from the receipt.
+pub fn reduce_owned_at(
+    plan: &FlowPlan030,
+    state: FlowState030,
+    event: &FlowEvent030,
+    now_ms: u64,
+) -> Result<FlowTransition030> {
+    reduce_state(plan, Cow::Owned(state), event, true, Some(now_ms))
 }
 
 /// Reduce a projection whose host binds the immutable plan separately. Check
@@ -139,7 +160,17 @@ pub fn reduce_owned_detached(
     state: FlowState030,
     event: &FlowEvent030,
 ) -> Result<FlowTransition030> {
-    reduce_state(plan, Cow::Owned(state), event, false)
+    reduce_state(plan, Cow::Owned(state), event, false, None)
+}
+
+/// Equivalent of [`reduce_owned_at`] for separately authenticated plans.
+pub fn reduce_owned_detached_at(
+    plan: &FlowPlan030,
+    state: FlowState030,
+    event: &FlowEvent030,
+    now_ms: u64,
+) -> Result<FlowTransition030> {
+    reduce_state(plan, Cow::Owned(state), event, false, Some(now_ms))
 }
 
 fn reduce_state(
@@ -147,6 +178,7 @@ fn reduce_state(
     state: Cow<'_, FlowState030>,
     event: &FlowEvent030,
     embed_plan: bool,
+    now_ms: Option<u64>,
 ) -> Result<FlowTransition030> {
     if state.identity != event.identity || event.event_id.is_empty() {
         return Err(FlowInputError030::Identity);
@@ -184,7 +216,7 @@ fn reduce_state(
     if !number::canonical(&state.revision) || event.expected_revision != state.revision {
         return Err(FlowInputError030::Revision);
     }
-    validate_plan(plan)?;
+    validate_plan(plan, &state)?;
     if state.visits.values().any(|v| !number::canonical(v)) {
         return Err(FlowInputError030::InvalidState(
             "Noncanonical visit counter".into(),
@@ -195,6 +227,8 @@ fn reduce_state(
         plan,
         state: state.into_owned(),
         event_id: &event.event_id,
+        now_ms,
+        wait_started_at_ms: None,
         ordinal: 0,
         effects: vec![],
         reassembling_queues: BTreeSet::new(),
@@ -211,6 +245,7 @@ fn reduce_state(
         event_id: event.event_id.clone(),
         revision: engine.state.revision.clone(),
         effect_ids: engine.effects.iter().map(|e| e.id.clone()).collect(),
+        wait_started_at_ms: engine.wait_started_at_ms,
     };
     engine.state.events.insert(
         event.event_id.clone(),
@@ -226,7 +261,7 @@ fn reduce_state(
     })
 }
 
-fn validate_plan(plan: &FlowPlan030) -> Result<()> {
+fn validate_plan(plan: &FlowPlan030, state: &FlowState030) -> Result<()> {
     let bad = |s: &str| FlowInputError030::InvalidPlan(s.into());
     if plan.format != "macro-agsdl-compiled-plan/2"
         || plan.versions.snapshot != "2"
@@ -236,15 +271,34 @@ fn validate_plan(plan: &FlowPlan030) -> Result<()> {
         return Err(bad("Unsupported plan version"));
     }
     let mut addresses = BTreeSet::new();
+    let mut waits = BTreeMap::new();
     for s in &plan.steps {
         if s.address.is_empty()
             || !addresses.insert(s.address.clone())
-            || !["agent", "approval", "call", "join", "compose"].contains(&s.r#type.as_str())
+            || !["agent", "approval", "call", "join", "compose", "wait"]
+                .contains(&s.r#type.as_str())
         {
             return Err(bad("Invalid step"));
         }
         if s.r#type == "agent" && (s.agent.is_none() || s.instance.is_none()) {
             return Err(bad("Agent binding missing"));
+        }
+        if s.r#type == "wait" {
+            if plan.versions.contract != crate::AGSDL_070
+                || s.agent.is_some()
+                || s.instance.is_some()
+                || s.delivery.is_some()
+                || s.timeout_ms_json.is_some()
+                || s.submission_contract_json.is_some()
+                || plan.entry.as_ref() == Some(&s.address)
+            {
+                return Err(bad("Invalid wait"));
+            }
+            waits.insert(
+                &s.address,
+                s.wait_duration_ms()
+                    .ok_or_else(|| bad("Invalid wait duration"))?,
+            );
         }
         if s.instance == Some(Instance030::New) && s.delivery.is_some() {
             return Err(bad("Delivery on new instance"));
@@ -262,6 +316,7 @@ fn validate_plan(plan: &FlowPlan030) -> Result<()> {
         return Err(bad("Missing entry"));
     }
     let mut routes = BTreeSet::new();
+    let mut wait_continuations = 0;
     for r in &plan.routes {
         if !addresses.contains(&r.source)
             || !["normal", "error"].contains(&r.kind.as_str())
@@ -269,10 +324,17 @@ fn validate_plan(plan: &FlowPlan030) -> Result<()> {
         {
             return Err(bad("Invalid route reference"));
         }
+        if waits.contains_key(&r.source) {
+            if r.key.is_some() {
+                return Err(bad("Wait cannot select a route by choice"));
+            }
+            wait_continuations += usize::from(r.kind == "normal");
+        }
         for t in &r.targets {
             match t {
                 Target030::Step {
                     address,
+                    message_json,
                     each_path_json,
                     concurrency_json,
                     max_json,
@@ -280,6 +342,11 @@ fn validate_plan(plan: &FlowPlan030) -> Result<()> {
                 } => {
                     if !addresses.contains(address) {
                         return Err(bad("Missing target"));
+                    }
+                    if waits.contains_key(address)
+                        && (message_json.is_some() || each_path_json.is_some())
+                    {
+                        return Err(bad("Wait cannot receive a message or item"));
                     }
                     if each_path_json.is_none()
                         && (concurrency_json.is_some() || max_json.is_some())
@@ -303,6 +370,9 @@ fn validate_plan(plan: &FlowPlan030) -> Result<()> {
                 }
             }
         }
+    }
+    if wait_continuations != waits.len() {
+        return Err(bad("Missing wait continuation"));
     }
     for j in &plan.joins {
         if !addresses.contains(&j.address)
@@ -334,6 +404,44 @@ fn validate_plan(plan: &FlowPlan030) -> Result<()> {
         if !addresses.contains(&scope.entry) {
             return Err(bad("Missing scope entry"));
         }
+        if waits.contains_key(&scope.entry) {
+            return Err(bad("Wait cannot be a composition entry"));
+        }
+    }
+    validate_waits(state, &waits)
+}
+
+fn validate_waits(state: &FlowState030, durations: &BTreeMap<&Address030, u64>) -> Result<()> {
+    let inconsistent =
+        || FlowInputError030::InvalidState("Wait differs from captured admission".into());
+    let mut active = BTreeSet::new();
+    for activation in state.activations.iter().filter(|a| a.phase == "waiting") {
+        let duration = activation
+            .step
+            .as_ref()
+            .and_then(|step| durations.get(step))
+            .ok_or_else(inconsistent)?;
+        let wait = state.waits.get(&activation.id).ok_or_else(inconsistent)?;
+        if state.stopping
+            || state.verdict.is_some()
+            || !active.insert(&activation.id)
+            || activation.physical
+            || activation.start_effect_id.is_some()
+            || activation.stop_effect_id.is_some()
+            || activation.result.is_some()
+            || activation.message_json.is_some()
+            || activation.item_json.is_some()
+            || activation
+                .producer
+                .as_ref()
+                .is_none_or(|p| p.output_json != activation.input_json)
+            || wait.started_at_ms.checked_add(*duration) != Some(wait.deadline_ms)
+        {
+            return Err(inconsistent());
+        }
+    }
+    if active.len() != state.waits.len() {
+        return Err(inconsistent());
     }
     Ok(())
 }
@@ -342,6 +450,8 @@ struct Engine<'a> {
     plan: &'a FlowPlan030,
     state: FlowState030,
     event_id: &'a str,
+    now_ms: Option<u64>,
+    wait_started_at_ms: Option<u64>,
     ordinal: usize,
     effects: Vec<FlowEffect030>,
     reassembling_queues: BTreeSet<String>,
@@ -760,6 +870,10 @@ impl Engine<'_> {
                 }
             }
             FlowEventKind030::Operator(event) => self.operator(event)?,
+            FlowEventKind030::Wake {
+                activation_id,
+                now_ms,
+            } => self.wake(activation_id, *now_ms)?,
             FlowEventKind030::Stop => {
                 if self.state.verdict.is_some() || self.state.stopping {
                     return Err(FlowInputError030::StaleReference);
@@ -1095,6 +1209,31 @@ impl Engine<'_> {
                 return self.fail(i, Failure030::new("VISIT_LIMIT"));
             }
             let s = self.step(&address).clone();
+            if s.r#type == "wait" {
+                let started_at_ms = self
+                    .now_ms
+                    .ok_or_else(|| invalid("Wait admission requires a wall clock"))?;
+                let duration = s
+                    .wait_duration_ms()
+                    .ok_or_else(|| invalid("Invalid wait duration"))?;
+                let deadline_ms = started_at_ms
+                    .checked_add(duration)
+                    .ok_or_else(|| invalid("Wait deadline overflow"))?;
+                let activation = &mut self.state.activations[i];
+                if activation.producer.is_none() || activation.message_json.is_some() {
+                    return Err(invalid("Wait requires an incoming output and no message"));
+                }
+                activation.phase = "waiting".into();
+                self.state.waits.insert(
+                    activation.id.clone(),
+                    Wait030 {
+                        started_at_ms,
+                        deadline_ms,
+                    },
+                );
+                self.wait_started_at_ms = Some(started_at_ms);
+                return Ok(());
+            }
             if s.r#type == "compose" {
                 self.state.activations[i].phase = "body".into();
                 let entry = self
@@ -1154,6 +1293,35 @@ impl Engine<'_> {
         );
         Ok(())
     }
+    fn wake(&mut self, id: &str, now_ms: u64) -> Result<()> {
+        let i = self.ai(id)?;
+        let activation = &self.state.activations[i];
+        let wait = self
+            .state
+            .waits
+            .get(id)
+            .ok_or(FlowInputError030::StaleReference)?;
+        if self.state.paused
+            || self.state.stopping
+            || self.state.verdict.is_some()
+            || activation.phase != "waiting"
+            || now_ms < wait.deadline_ms
+        {
+            return Err(FlowInputError030::StaleReference);
+        }
+        let step = activation
+            .step
+            .as_ref()
+            .ok_or(FlowInputError030::StaleReference)?;
+        let producer = activation
+            .producer
+            .clone()
+            .ok_or(FlowInputError030::StaleReference)?;
+        let route = self.select(step, "normal", None)?;
+        self.state.waits.remove(id);
+        self.follow(i, route, producer)
+    }
+
     fn physical_end(&mut self, i: usize) {
         self.state
             .operator_holds
@@ -1769,10 +1937,10 @@ impl Engine<'_> {
                             }
                         }
                         let work_type = &self.step(address).r#type;
-                        if ["call", "join"].contains(&work_type.as_str())
+                        if ["call", "join", "wait"].contains(&work_type.as_str())
                             && item.message_json.is_some()
                         {
-                            return Err(invalid("Message for call or join"));
+                            return Err(invalid("Message for call, join or wait"));
                         }
                         if ["agent", "approval", "compose"].contains(&work_type.as_str())
                             && item.message_json.is_none()
@@ -2164,6 +2332,7 @@ impl Engine<'_> {
     fn cancel(&mut self, i: usize) -> Result<()> {
         self.invalidate_prepare(i);
         let activation_id = self.state.activations[i].id.clone();
+        self.state.waits.remove(&activation_id);
         self.state
             .route_barriers
             .retain(|b| b.activation_id != activation_id);
@@ -2781,6 +2950,8 @@ mod tests {
                 plan: &plan,
                 state: FlowState030::new(identity()),
                 event_id: "event",
+                now_ms: None,
+                wait_started_at_ms: None,
                 ordinal: 0,
                 effects: vec![],
                 reassembling_queues: BTreeSet::new(),
@@ -2848,6 +3019,8 @@ mod tests {
             plan: &plan,
             state,
             event_id: "event",
+            now_ms: None,
+            wait_started_at_ms: None,
             ordinal: 0,
             effects: vec![],
             reassembling_queues: BTreeSet::new(),

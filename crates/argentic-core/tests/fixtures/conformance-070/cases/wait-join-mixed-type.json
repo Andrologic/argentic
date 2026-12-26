@@ -1,0 +1,27 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-join-mixed-type",
+  "agents": {
+    "list": {
+      "harness": "example", "permissions": "read-only",
+      "results": {"value": {"schema": {"type": "array", "items": {"type": "string"}}}}
+    },
+    "single": {
+      "harness": "example", "permissions": "read-only",
+      "results": {"value": {"schema": {"type": "string"}}}
+    }
+  },
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {"type": "call", "command": "prepare", "next": ["choose", "other"]},
+      "choose": {"type": "approval", "next": {"many": "a", "one": "b"}},
+      "a": {"type": "agent", "agent": "list", "next": "delay"},
+      "b": {"type": "agent", "agent": "single", "next": "delay"},
+      "delay": {"type": "wait", "durationMs": 1, "next": "join"},
+      "other": {"type": "call", "command": "check", "next": "join"},
+      "join": {"type": "join", "next": {"step": "approve", "each": ["branches", "choose", "results", "value"]}},
+      "approve": {"type": "approval", "next": {"ok": []}}
+    }
+  }
+}

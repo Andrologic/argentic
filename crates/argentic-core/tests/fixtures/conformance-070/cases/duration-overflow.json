@@ -1,0 +1,12 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "duration-overflow",
+  "agents": {},
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {"type": "call", "command": "prepare", "next": "delay"},
+      "delay": {"type": "wait", "durationMs": 9007199254740992, "next": []}
+    }
+  }
+}

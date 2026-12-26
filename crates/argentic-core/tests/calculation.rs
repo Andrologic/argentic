@@ -107,6 +107,42 @@ fn prepared(items: usize, padding: usize) -> String {
 }
 
 #[test]
+fn delayed_preparation_preserves_the_original_choice_and_rejects_an_unrelated_producer() {
+    let output = json!({"text":"approved","results":{"items":["one","two"]},"choice":"pass"});
+    let mut input: Value = serde_json::from_str(&fanout_input(&output)).unwrap();
+    let mut plan: Value = serde_json::from_str(input["planJson"].as_str().unwrap()).unwrap();
+    plan["versions"] = json!({"contract":argentic_core::AGSDL_070});
+    for (name, next) in [("first", "second"), ("second", "worker")] {
+        let wait = json!({"type":"wait","durationMs":10,"next":next});
+        plan["steps"].as_array_mut().unwrap().push(json!({
+            "address":[name],"scope":[],"type":"wait","declarationJson":wait.to_string()
+        }));
+    }
+    input["reference"]["route"]["source"] = json!(["second"]);
+    plan["routes"][0]["source"] = json!(["second"]);
+    plan["routes"].as_array_mut().unwrap().extend([
+        json!({"source":["lead"],"kind":"normal","key":"pass","targets":[{"kind":"step","address":["first"]}]}),
+        json!({"source":["first"],"kind":"normal","key":null,"targets":[{"kind":"step","address":["second"]}]}),
+    ]);
+    let mut prepare = |plan: &Value| {
+        input["planJson"] = json!(plan.to_string());
+        serde_json::from_str::<Value>(&calculation::route(&input.to_string(), number).unwrap())
+            .unwrap()
+    };
+    let report = prepare(&plan);
+    assert_eq!(report["kind"], "ready", "{report}");
+    let ready: Value = serde_json::from_str(report["resultJson"].as_str().unwrap()).unwrap();
+    assert_eq!(ready["batches"][0]["items"][1]["itemJson"], r#""two""#);
+    plan["routes"][1]["key"] = json!("fail");
+    let report = prepare(&plan);
+    assert_eq!(report["kind"], "failed", "{report}");
+    plan["routes"][1]["key"] = json!("pass");
+    plan["routes"][2]["targets"][0]["address"] = json!(["first"]);
+    let report = prepare(&plan);
+    assert_eq!(report["kind"], "failed", "{report}");
+}
+
+#[test]
 fn fanout_preparation_delivers_each_item_once() {
     let result: Value = serde_json::from_str(&prepared(3, 4)).unwrap();
     assert_eq!(result["kind"], "ready", "{result}");

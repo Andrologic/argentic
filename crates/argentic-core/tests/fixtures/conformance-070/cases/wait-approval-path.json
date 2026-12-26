@@ -1,0 +1,19 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-approval-path",
+  "agents": {"a": {"harness": "example", "permissions": "read-only"}},
+  "mcpServers": {"applications": {"url": "https://applications.example.org/mcp"}},
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {"type": "agent", "agent": "a", "next": "delay"},
+      "delay": {"type": "wait", "durationMs": 1, "next": "check"},
+      "check": {"type": "approval", "next": {"ok": "end"}},
+      "end": {
+        "type": "call",
+        "mcp": {"server": "applications", "tool": "check"},
+        "arguments": {"bad": {"path": ["message", "resources", "text", "child"]}}
+      }
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-composition",
+  "agents": {"a": {"harness": "example", "permissions": "read-only"}},
+  "compositions": {
+    "c": {
+      "entry": "check",
+      "steps": {
+        "check": {"type": "approval", "next": {"ok": "delay"}},
+        "delay": {"type": "wait", "durationMs": 5, "next": {"output": "done"}}
+      },
+      "outputs": ["done"]
+    }
+  },
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {
+        "type": "agent",
+        "agent": "a",
+        "next": {
+          "step": "review",
+          "message": {
+            "prompt": "Publish the draft.",
+            "resources": {"draft": {"from": ["text"]}}
+          }
+        }
+      },
+      "review": {"type": "compose", "composition": "c", "next": {"done": "end"}},
+      "end": {"type": "agent", "agent": "a", "next": []}
+    }
+  }
+}

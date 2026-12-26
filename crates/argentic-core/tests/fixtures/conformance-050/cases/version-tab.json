@@ -1,0 +1,11 @@
+{
+  "contract": "agsdl-0.5.0",
+  "id": "version-tab",
+  "agents": {
+    "editor": {
+      "harness": "example",
+      "permissions": "read-only",
+      "harnessVersion": ">=1.0.0\t<2.0.0"
+    }
+  }
+}

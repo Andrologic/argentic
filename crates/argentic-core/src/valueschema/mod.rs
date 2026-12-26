@@ -55,6 +55,8 @@ pub(crate) enum PointerPart {
     Key(String),
     Index(usize),
     Number(NumberToken),
+    /// Internal wildcard for one element of a fan-out, never an authored key.
+    EachItem,
 }
 
 impl PointerPart {
@@ -64,6 +66,7 @@ impl PointerPart {
         match self {
             PointerPart::Key(name) => name.clone(),
             PointerPart::Index(index) => index.to_string(),
+            PointerPart::EachItem => "*".to_owned(),
             PointerPart::Number(token) => token.raw().to_owned(),
         }
     }
@@ -80,6 +83,7 @@ impl PointerPart {
         match self {
             PointerPart::Key(_) => None,
             PointerPart::Index(index) => Some(Num::Host(*index)),
+            PointerPart::EachItem => Some(Num::Host(0)),
             PointerPart::Number(token) => Some(Num::Token(token)),
         }
     }
@@ -107,6 +111,7 @@ pub(crate) fn path_pointer(path: &[PointerPart]) -> String {
                 }
             }
             PointerPart::Index(index) => write!(out, "{index}").expect("string writer"),
+            PointerPart::EachItem => out.push('*'),
             PointerPart::Number(token) => out.push_str(token.raw()),
         }
     }
@@ -401,14 +406,25 @@ pub(crate) fn check_value(
     emit: &mut EmitProblem<'_>,
 ) -> Result<(), OutsideShape> {
     check_shape(schema, budget)?;
+    let Some(root) = schema_object(schema) else {
+        return Ok(());
+    };
+    check_constraints(value, root, path, budget, emit, false)
+}
+
+fn check_constraints(
+    value: &Value,
+    root: &Object,
+    path: &[PointerPart],
+    budget: &SourceBudget,
+    emit: &mut EmitProblem<'_>,
+    enum_member: bool,
+) -> Result<(), OutsideShape> {
     enum Task<'a> {
         Check(&'a Value, &'a Object, String),
         Unknown(&'a str, String),
     }
-    let mut pending: Vec<Task<'_>> = schema_object(schema)
-        .map(|node| Task::Check(value, node, path_pointer(path)))
-        .into_iter()
-        .collect();
+    let mut pending = vec![Task::Check(value, root, path_pointer(path))];
     while let Some(task) = pending.pop() {
         let (item, node, here) = match task {
             Task::Unknown(name, at) => {
@@ -429,7 +445,11 @@ pub(crate) fn check_value(
             emit(&here, &|| format!("expected {kind}"))?;
             continue;
         }
-        if let Some(allowed) = node.get("enum").and_then(Value::as_array) {
+        if let Some(allowed) = node
+            .get("enum")
+            .and_then(Value::as_array)
+            .filter(|_| !enum_member || !std::ptr::eq(node, root))
+        {
             let mut matched = false;
             for candidate in allowed {
                 if equal_v030_with_budget(item, candidate, budget, &here)? {
@@ -522,6 +542,78 @@ pub(crate) fn check_value(
     Ok(())
 }
 
+/// Literal selections preserve exact authored indices. An item selection
+/// succeeds if any element of the list carries the entire remaining path.
+pub(crate) fn has_path(
+    value: &Value,
+    path: &[PointerPart],
+    budget: &SourceBudget,
+    at: &str,
+) -> Result<bool, OutsideShape> {
+    let mut pending = vec![(value, path)];
+    while let Some((value, path)) = pending.pop() {
+        budget.work(1, at)?;
+        let Some((part, rest)) = path.split_first() else {
+            return Ok(true);
+        };
+        let next = match (value, part) {
+            (Value::Object(object), PointerPart::Key(name)) => {
+                budget.work(name.len().div_ceil(8), at)?;
+                object.get(name)
+            }
+            (Value::Array(items), PointerPart::EachItem) => {
+                budget.work(items.len(), at)?;
+                budget.bytes(items.len() * 32, at)?;
+                pending.extend(items.iter().rev().map(|item| (item, rest)));
+                continue;
+            }
+            (Value::Array(items), PointerPart::Index(index)) => items.get(*index),
+            (Value::Array(items), PointerPart::Number(number)) => {
+                charge_number(budget, number, at)?;
+                let limit = crate::exact::BigInteger::from_usize(items.len());
+                crate::integers::bounded_integer030(number.raw(), &limit)
+                    .ok()
+                    .and_then(|index| index.to_usize())
+                    .and_then(|index| items.get(index))
+            }
+            _ => None,
+        };
+        if let Some(next) = next {
+            pending.push((next, rest));
+        }
+    }
+    Ok(false)
+}
+
+fn enum_allows_path(
+    node: &Object,
+    members: &[Value],
+    path: &[PointerPart],
+    budget: &SourceBudget,
+    at: &str,
+) -> Result<bool, OutsideShape> {
+    for member in members {
+        if has_path(member, path, budget, at)? {
+            let mut valid = true;
+            check_constraints(
+                member,
+                node,
+                &[],
+                budget,
+                &mut |_, _| {
+                    valid = false;
+                    Ok(())
+                },
+                true,
+            )?;
+            if valid {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Result of `descend(schema, path)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Descent {
@@ -548,10 +640,17 @@ pub(crate) fn descend_checked(
     at: &str,
 ) -> Result<Descent, OutsideShape> {
     let mut node = schema_object(schema);
-    for part in path {
+    for (index, part) in path.iter().enumerate() {
         let Some(current) = node else {
             return Ok(Descent::Unknown);
         };
+        if let Some(members) = current.get("enum").and_then(Value::as_array) {
+            if !enum_allows_path(current, members, &path[index..], budget, at)? {
+                return Ok(Descent::Refused(
+                    "no allowed enum value contains the selected path".into(),
+                ));
+            }
+        }
         let kind = kind_of(current);
         if let PointerPart::Number(number) = part {
             charge_number(budget, number, at)?;

@@ -13,6 +13,40 @@ fn invalid(pointer: &str, message: impl Into<String>) -> Failure {
     }
 }
 
+fn declared(document: &Object) -> Option<&Value> {
+    document
+        .get("flow")
+        .and_then(Value::as_object)
+        .and_then(|flow| flow.get("input"))
+}
+
+/// Check a separate AgSDL launch argument against a validated document.
+/// An explicit JSON null counts as supplied. A flow without a declaration
+/// accepts no argument, even though its ordinary entry message can carry a
+/// resource named `input` (see [`accept_run_input`]).
+pub fn accept_launch_input(
+    document_json: &str,
+    value_json: Option<&str>,
+    budget: &SourceBudget,
+) -> Result<Option<String>, Failure> {
+    budget.json_input(document_json.as_bytes(), "/source")?;
+    let document =
+        exact::decode(document_json).map_err(|error| invalid("/source", error.message))?;
+    let document = document
+        .as_object()
+        .ok_or_else(|| invalid("/source", "expected a document"))?;
+    match (declared(document), value_json) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(invalid("", "flow declares no input")),
+        (Some(_), None) => Err(invalid("", "flow input is required")),
+        (Some(schema), Some(value)) => {
+            budget.json_input(value.as_bytes(), "/entry")?;
+            let value = exact::decode(value).map_err(|error| invalid("", error.message))?;
+            validate(&value, schema, budget).map(Some)
+        }
+    }
+}
+
 pub(crate) fn accept(
     document: &Object,
     message_json: Option<&str>,
@@ -22,13 +56,10 @@ pub(crate) fn accept(
     if !contract.is_some_and(crate::supports_run_input) {
         return Ok(None);
     }
-    let schema = document
-        .get("flow")
-        .and_then(Value::as_object)
-        .and_then(|flow| flow.get("input"));
+    let schema = declared(document);
     // With no declaration the official contract reserves no resource name
     // in the ordinary entry message.
-    if schema.is_none() && contract == Some(crate::AGSDL_050) {
+    if schema.is_none() && contract != Some(crate::RUN_INPUT_PROTOTYPE) {
         return Ok(None);
     }
     let message = message_json
@@ -53,7 +84,7 @@ pub(crate) fn accept(
     let value = input
         .and_then(Value::as_object)
         .filter(|resource| {
-            contract != Some(crate::AGSDL_050)
+            contract == Some(crate::RUN_INPUT_PROTOTYPE)
                 || resource.get("mediaType").and_then(Value::as_str) == Some("application/json")
         })
         .and_then(|resource| resource.get("value"))

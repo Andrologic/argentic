@@ -445,7 +445,9 @@ impl<'a> Reader<'a> {
             super::RUN_INPUT_PROJECT_FORMAT => contract == Some(argentic_core::RUN_INPUT_PROTOTYPE),
             FORMAT_2 => matches!(
                 contract,
-                Some(argentic_core::AGSDL_040 | argentic_core::AGSDL_050)
+                Some(
+                    argentic_core::AGSDL_040 | argentic_core::AGSDL_050 | argentic_core::AGSDL_070
+                )
             ),
             _ => contract == Some(argentic_core::AGSDL_040),
         };
@@ -716,9 +718,12 @@ impl<'a> Reader<'a> {
 
     fn step(&mut self, step: &mut Value, owner: &str, pointer: &str) -> Result<()> {
         self.message(step, owner, pointer, "prompt")?;
+        let compose = step.get("type").and_then(Value::as_str) == Some("compose");
         if let Some(next) = step.get_mut("next") {
             let at = child(pointer, "next");
-            if next.is_object() && next.get("step").is_none() && next.get("output").is_none() {
+            if next.is_object()
+                && (compose || (next.get("step").is_none() && next.get("output").is_none()))
+            {
                 for (name, route) in next.as_object_mut().unwrap() {
                     self.route(route, owner, &child(&at, name))?;
                 }

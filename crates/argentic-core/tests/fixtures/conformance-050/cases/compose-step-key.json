@@ -1,0 +1,39 @@
+{
+  "contract": "agsdl-0.5.0",
+  "id": "compose-step-key",
+  "agents": {
+    "a": {
+      "harness": "example",
+      "permissions": "full"
+    }
+  },
+  "compositions": {
+    "c": {
+      "entry": "s",
+      "outputs": [
+        "ok"
+      ],
+      "steps": {
+        "s": {
+          "type": "agent",
+          "agent": "a",
+          "next": {
+            "output": "ok"
+          }
+        }
+      }
+    }
+  },
+  "flow": {
+    "entry": "x",
+    "steps": {
+      "x": {
+        "type": "compose",
+        "composition": "c",
+        "next": {
+          "step": []
+        }
+      }
+    }
+  }
+}

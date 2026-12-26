@@ -48,12 +48,28 @@ pub(crate) fn read_path(current: &Value, path: &Value) -> Result<Value> {
         return fail("OPERAND", "", "Selection path must be a list.");
     };
     let mut value = current;
-    for part in parts {
+    for (index, part) in parts.iter().enumerate() {
+        // Build a JSON pointer only on failure, up to the first missing
+        // segment. The path may include an exact integer in exponent form.
+        let missing = |message: &str| {
+            let mut pointer = String::new();
+            for part in &parts[..=index] {
+                pointer.push('/');
+                match part {
+                    Value::String(name) => {
+                        pointer.push_str(&name.replace('~', "~0").replace('/', "~1"))
+                    }
+                    Value::Number(number) => pointer.push_str(number.raw()),
+                    _ => {}
+                }
+            }
+            Failure::new("OPERAND", &pointer, message)
+        };
         match (part, value) {
             (Value::String(key), Value::Object(object)) => {
                 value = object
                     .get(key)
-                    .ok_or_else(|| Failure::new("OPERAND", "", "Missing selection property."))?;
+                    .ok_or_else(|| missing("Missing selection property."))?;
             }
             (Value::Number(number), Value::Array(items)) => {
                 let d = decimal(number);
@@ -61,14 +77,14 @@ pub(crate) fn read_path(current: &Value, path: &Value) -> Result<Value> {
                     || d.exponent.is_negative()
                     || d.exponent > exact::BigInteger::from_usize(items.len().to_string().len())
                 {
-                    return fail("OPERAND", "", "Invalid selection index.");
+                    return Err(missing("Invalid selection index."));
                 }
                 // Even zero with an enormous exponent is rejected above, as TS
                 // checks the normalized exponent before indexing.
                 if super::integers::compare_integers030(number.raw(), &items.len().to_string())?
                     .is_ge()
                 {
-                    return fail("OPERAND", "", "Missing selection index.");
+                    return Err(missing("Missing selection index."));
                 }
                 let index = super::integers::bounded_integer030(
                     number.raw(),
@@ -78,13 +94,7 @@ pub(crate) fn read_path(current: &Value, path: &Value) -> Result<Value> {
                 .expect("index bounded by materialized array");
                 value = &items[index];
             }
-            _ => {
-                return fail(
-                    "OPERAND",
-                    "",
-                    "Selection container does not match its path.",
-                )
-            }
+            _ => return Err(missing("Selection container does not match its path.")),
         }
     }
     Ok(clone(value))

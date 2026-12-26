@@ -16,7 +16,7 @@ use crate::argentic_core::{
         self, Expansion, ItemContext, RouteSource, RouteTarget, Scope, ScopeStep, TargetBatch,
     },
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 /// Encoded length of a native value, counted without building the text.
 fn json_len(v: &Value) -> usize {
     let mut count = ByteCount::default();
@@ -83,6 +83,92 @@ fn eq_native(e: Option<&E>, v: &Value) -> bool {
 fn correlation<T>(p: &str, message: &str) -> Result<T> {
     c::fail("CORRELATION", p, message)
 }
+
+/// A delayed route may attest a producer from an earlier step. Follow only the
+/// selected producer route, ordinary waits and outward composition exits. No
+/// intervening work can grant the authority of the original producer.
+fn reaches_wait(
+    plan: &E,
+    destination: &E,
+    producer: &E,
+    output_json: &Value,
+    error: bool,
+) -> Result<bool> {
+    if get(field(plan, "versions")?, "contract").and_then(E::as_str) != Some(crate::AGSDL_070) {
+        return Ok(false);
+    }
+    let output = c::decode(output_json)?;
+    let key = if error {
+        None
+    } else {
+        match txt(get(producer, "type"))? {
+            "agent" | "approval" => get(&output, "choice").and_then(E::as_str),
+            "call" | "join" => get(&output, "outcome").and_then(E::as_str),
+            _ => return Ok(false),
+        }
+    };
+    let address = field(producer, "address")?;
+    let destination = field(destination, "address")?;
+    let mut waits = HashSet::new();
+    for step in list(get(plan, "steps"))? {
+        if get(step, "type").and_then(E::as_str) == Some("wait") {
+            waits.insert(exact::encode(field(step, "address")?));
+        }
+    }
+    let mut routes = HashMap::new();
+    let mut todo = Vec::new();
+    for route in list(get(plan, "routes"))? {
+        let step = field(route, "source")?;
+        let kind = txt(get(route, "kind"))?;
+        let choice = get(route, "key").and_then(E::as_str);
+        if kind == "normal"
+            && routes
+                .insert((exact::encode(step), choice), route)
+                .is_some()
+        {
+            return correlation("", "Ambiguous wait continuation.");
+        }
+        if kind == (if error { "error" } else { "normal" })
+            && exact::equal(step, address)
+            && (choice.is_none() || choice == key)
+        {
+            todo.push(route);
+        }
+    }
+    if todo.len() != 1 {
+        return Ok(false);
+    }
+    let mut visited = HashSet::new();
+    while let Some(route) = todo.pop() {
+        for target in list(get(route, "targets"))? {
+            let continuation = match txt(get(target, "kind"))? {
+                "step" => {
+                    let step = field(target, "address")?;
+                    if exact::equal(step, destination) {
+                        return Ok(true);
+                    }
+                    let step = exact::encode(step);
+                    if !waits.contains(&step) {
+                        continue;
+                    }
+                    (step, None)
+                }
+                "output" => (
+                    exact::encode(field(target, "scope")?),
+                    Some(txt(get(target, "name"))?),
+                ),
+                _ => return Ok(false),
+            };
+            if let Some(next) = routes.get(&continuation) {
+                if visited.insert(continuation) {
+                    todo.push(*next);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn remap(e: Error, codes: &[&str]) -> Error {
     match e {
         Error::Failure(mut e) if codes.contains(&e.code) => {
@@ -166,14 +252,26 @@ fn prepare(
             }
             _ => false,
         };
-    if !direct && !compose {
+    let delay = get(source_step, "type").and_then(E::as_str) == Some("wait")
+        && reference.get("kind").eq_str("normal");
+    if if delay {
+        !reaches_wait(
+            &plan,
+            source_step,
+            producer_step,
+            producer.get("outputJson"),
+            source.get("kind").eq_str("error"),
+        )?
+    } else {
+        !direct && !compose
+    } {
         return correlation("", "The producer is outside the selected route.");
     }
     if if reference.get("kind").eq_str("error") {
         !source.get("kind").eq_str("error")
     } else {
         !native::equal(source.get("kind"), producer.get("kind"))
-            && !(compose && source.get("kind").eq_str("error"))
+            && !((compose || delay) && source.get("kind").eq_str("error"))
     } {
         return correlation("", "Producer kind contradicts the selected route.");
     }

@@ -690,11 +690,12 @@ pub(crate) fn compile_with_budget(
                 .targets
                 .iter()
                 .rev()
-                .map(|target| (target, route.scope))
+                .map(|target| (target, route.scope, None))
                 .collect();
             let mut targets = Vec::new();
             let mut seen = HashSet::new();
-            while let Some((target, scope)) = todo.pop() {
+            let mut delays = HashSet::new();
+            while let Some((target, scope, delayed_by)) = todo.pop() {
                 match target {
                     NormalizedTarget::Step {
                         address,
@@ -703,7 +704,32 @@ pub(crate) fn compile_with_budget(
                         each,
                         ..
                     } => {
-                        if !seen.insert(address) {
+                        // Only the wait's normal route forwards the agent's output.
+                        // A loop may present the same delayed continuation again.
+                        let name = address.last().expect("normalized step address");
+                        if !receives
+                            && contexts[scope].steps[name.as_str()]
+                                .as_object()
+                                .and_then(|d| d.get("type"))
+                                .and_then(E::as_str)
+                                == Some("wait")
+                        {
+                            if delays.insert(address) {
+                                let key = address.join("/");
+                                let Some(next) = outward.get(&(key.as_str(), None)) else {
+                                    return fail("ROUTES", "", "Missing wait continuation.");
+                                };
+                                expectation_budget.edges(next.targets.len(), composition)?;
+                                todo.extend(
+                                    next.targets
+                                        .iter()
+                                        .rev()
+                                        .map(|t| (t, next.scope, Some(address))),
+                                );
+                            }
+                            continue;
+                        }
+                        if !seen.insert((address, delayed_by)) {
                             return fail("DUPLICATE", "", "Repeated route target.");
                         }
                         if *receives {
@@ -725,7 +751,7 @@ pub(crate) fn compile_with_budget(
                                 .targets
                                 .iter()
                                 .rev()
-                                .map(|target| (target, route.scope)),
+                                .map(|target| (target, route.scope, delayed_by)),
                         );
                     }
                 }
@@ -808,6 +834,38 @@ pub(crate) fn compile_with_budget(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn agent_submissions_account_for_delayed_mission_consumers() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/conformance-070/cases");
+        for (case, selector, expected) in [
+            ("wait-instructions", "/defaultInstructions", "string"),
+            ("wait-instructions-item", "/defaultInstructions", "list"),
+            (
+                "wait-instructions-index",
+                "/instructionsByChoice/split",
+                "list",
+            ),
+        ] {
+            let source = std::fs::read_to_string(fixtures.join(format!("{case}.json"))).unwrap();
+            let parsed = exact::decode(&source).unwrap();
+            let graph = compile(parsed.as_object().unwrap()).unwrap();
+            let step = graph
+                .steps
+                .iter()
+                .find(|step| step.get("agent").eq_str("lead"))
+                .unwrap();
+            let contract = step
+                .get("submissionContractJson")
+                .text()
+                .unwrap()
+                .utf8()
+                .unwrap();
+            let contract: serde_json::Value = serde_json::from_str(&contract).unwrap();
+            assert_eq!(contract.pointer(selector), Some(&json!(expected)), "{case}");
+        }
+    }
 
     fn repeated_composition(copies: usize, payload: serde_json::Value) -> E {
         let steps = (0..copies)

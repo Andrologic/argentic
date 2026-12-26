@@ -1,0 +1,40 @@
+{
+  "contract": "agsdl-0.5.0",
+  "id": "input-enum-some",
+  "agents": {},
+  "mcpServers": {
+    "venues": {
+      "url": "https://venues.example.org/mcp"
+    }
+  },
+  "flow": {
+    "entry": "lookup",
+    "steps": {
+      "lookup": {
+        "type": "call",
+        "mcp": {
+          "server": "venues",
+          "tool": "quotes"
+        },
+        "arguments": {
+          "city": {
+            "input": [
+              "city"
+            ]
+          }
+        }
+      }
+    },
+    "input": {
+      "type": "object",
+      "enum": [
+        {
+          "name": "A"
+        },
+        {
+          "city": "Paris"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-chain-path",
+  "agents": {"a": {"harness": "example", "permissions": "read-only"}},
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {"type": "agent", "agent": "a", "next": "first"},
+      "first": {"type": "wait", "durationMs": 1, "next": "second"},
+      "second": {
+        "type": "wait",
+        "durationMs": 1,
+        "next": {"step": "end", "message": {"resources": {"bad": {"from": ["text", "child"]}}}}
+      },
+      "end": {"type": "approval", "next": {"ok": []}}
+    }
+  }
+}

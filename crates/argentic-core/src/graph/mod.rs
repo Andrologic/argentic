@@ -456,7 +456,10 @@ pub(crate) fn step_routes<'a>(decl: &'a Object, pointer: &[PointerPart]) -> Vec<
     let mut out = Vec::new();
     if let Some(next) = decl.get("next") {
         match next {
-            Value::Object(map) if is_route_map(next) => {
+            Value::Object(map)
+                if is_route_map(next)
+                    || decl.get("type").and_then(Value::as_str) == Some("compose") =>
+            {
                 for (choice, route) in map.iter() {
                     out.push(StepRoute {
                         kind: RouteKind::Normal,
@@ -505,8 +508,12 @@ pub(crate) struct Node<'a> {
     pub(crate) agent: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Edge<'a> {
     pub(crate) src: String,
+    /// The actual producer when a normal wait forwards an earlier output.
+    producer: Option<String>,
+    pub(crate) list_instructions: bool,
     pub(crate) dst: String,
     pub(crate) kind: RouteKind,
     pub(crate) key: Option<String>,
@@ -530,6 +537,8 @@ impl<'a> Edge<'a> {
         let each = fanout.and_then(|item| item.get("each"));
         Self {
             src,
+            producer: None,
+            list_instructions: false,
             dst,
             kind,
             key,
@@ -543,6 +552,15 @@ impl<'a> Edge<'a> {
     /// `JSON.stringify([edge.kind, edge.key])` as a comparable value.
     pub(crate) fn group(&self) -> (RouteKind, Option<String>) {
         (self.kind, self.key.clone())
+    }
+
+    pub(crate) fn producer(&self) -> &str {
+        self.producer.as_deref().unwrap_or(&self.src)
+    }
+
+    pub(crate) fn normal_route(&self) -> bool {
+        // A wait can deliver a handled error on its normal continuation.
+        self.producer.is_some() || self.kind == RouteKind::Normal
     }
 }
 
@@ -1179,6 +1197,127 @@ impl<'a> Graph<'a> {
             .and_then(|scope| scope.composition.as_deref())
     }
 
+    /// Path membership and instance checks need structural edges. Message,
+    /// operand and mission checks need the values carried by these edges.
+    pub(crate) fn with_deliveries<T, E: From<Unshaped>>(
+        &mut self,
+        unused_handler: Option<(&'a Value, &OrderedSet<String>)>,
+        check: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let waits = self.nodes.values().any(|node| node.kind == "wait");
+        if !waits && unused_handler.is_none() {
+            return check(self);
+        }
+        let count = self.edges.len();
+        if let Some((route, reached)) = unused_handler {
+            // An unused flow handler is still a declared error route. It is
+            // an input only to handlers without a path from the flow entry.
+            self.nodes.set(
+                String::new(),
+                Node {
+                    addr: String::new(),
+                    decl: None,
+                    scope: 0,
+                    name: "flow onError".into(),
+                    kind: "error",
+                    pointer: vec![key("flow"), key("onError")],
+                    agent: None,
+                },
+            );
+            let at = [key("flow"), key("onError")];
+            self.work(route_len(route))?;
+            self.bytes(route_len(route) * 512)?;
+            for item in route_items(route, &at)? {
+                let dst = if item.kind == TargetKind::Step && !reached.contains(item.name) {
+                    self.resolve(0, item.name)?.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                self.edges.push(Edge::new(
+                    String::new(),
+                    dst,
+                    RouteKind::Error,
+                    None,
+                    item.message,
+                    item.pointer,
+                    item.fanout,
+                ));
+            }
+            self.successors.take();
+            self.predecessors.take();
+        }
+        let original = if waits {
+            let deliveries = self.deliveries()?;
+            self.predecessors.take();
+            self.successors.take();
+            Some(std::mem::replace(&mut self.edges, deliveries))
+        } else {
+            None
+        };
+        let result = check(self);
+        if let Some(edges) = original {
+            self.edges = edges;
+        }
+        if unused_handler.is_some() {
+            self.edges.truncate(count);
+            self.nodes.pop();
+        }
+        self.predecessors.take();
+        self.successors.take();
+        result
+    }
+
+    fn deliveries(&self) -> GraphResult<Vec<Edge<'a>>> {
+        self.work(self.edges.len())?;
+        self.bytes(self.edges.len() * std::mem::size_of::<Edge>())?;
+        let mut deliveries = Vec::new();
+        for edge in &self.edges {
+            if self.node_at(&edge.dst)?.kind == "wait"
+                && edge.message.is_none()
+                && edge.each.is_none()
+            {
+                continue;
+            }
+            let cost = 256
+                + edge.src.len()
+                + edge.dst.len()
+                + path_pointer(&edge.pointer).len() * 2
+                + edge.pointer.len() * 48;
+            if edge.kind == RouteKind::Error || self.node_at(&edge.src)?.kind != "wait" {
+                self.bytes(cost + edge.key.as_ref().map_or(0, String::len))?;
+                deliveries.push(edge.clone());
+                continue;
+            }
+            let mut pending = vec![edge.src.as_str()];
+            let mut seen = HashSet::new();
+            while let Some(addr) = pending.pop() {
+                if !seen.insert(addr) {
+                    continue;
+                }
+                let sources = self.incoming(addr)?;
+                self.work(1 + sources.len())?;
+                self.bytes(64 + sources.len() * 16)?;
+                for &index in sources {
+                    let source = &self.edges[index];
+                    if source.kind == RouteKind::Normal && self.node_at(&source.src)?.kind == "wait"
+                    {
+                        pending.push(&source.src);
+                    } else {
+                        self.bytes(
+                            cost + source.src.len() + source.key.as_ref().map_or(0, String::len),
+                        )?;
+                        let mut delivery = edge.clone();
+                        delivery.producer = Some(source.src.clone());
+                        delivery.kind = source.kind;
+                        delivery.key.clone_from(&source.key);
+                        deliveries.push(delivery);
+                    }
+                }
+            }
+        }
+        Ok(deliveries)
+    }
+
     pub(crate) fn work(&self, units: usize) -> GraphResult<()> {
         graph_work(&self.source, units, self.composition_name())
     }
@@ -1492,13 +1631,9 @@ fn join_origin(graph: &Graph<'_>, join: &str, idom: &HashMap<&str, &str>) -> Gra
                 let mut first = None;
                 for &edge in edges {
                     let dst = &graph.edges[edge].dst;
-                    if dst == join
-                        || reaching.contains(dst)
-                        || (dst == step
-                            && graph
-                                .reachable(dst, &[step.to_owned()].into_iter().collect())?
-                                .contains(join))
-                    {
+                    // A retry starts a new fork and cannot be a second
+                    // independent path of the group being analysed.
+                    if dst != step && (dst == join || reaching.contains(dst)) {
                         if first.is_some_and(|first| first != dst) {
                             return Ok(true);
                         }

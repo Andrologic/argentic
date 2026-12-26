@@ -1,0 +1,232 @@
+{
+  "composition-input": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "error-input": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "extension-false": {
+    "errors": [
+      "SHAPE"
+    ],
+    "warnings": []
+  },
+  "extension-true": {
+    "errors": [
+      "SHAPE"
+    ],
+    "warnings": []
+  },
+  "input-enum-all": {
+    "errors": [],
+    "warnings": []
+  },
+  "input-enum-nested": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "input-enum-none": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "input-enum-restricted": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "input-enum-some": {
+    "errors": [],
+    "warnings": []
+  },
+  "input-index": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "input-null": {
+    "errors": [],
+    "warnings": []
+  },
+  "input-optional": {
+    "errors": [],
+    "warnings": []
+  },
+  "no-input": {
+    "errors": [],
+    "warnings": []
+  },
+  "result-040-all": {
+    "errors": [],
+    "warnings": []
+  },
+  "result-040-each": {
+    "errors": [],
+    "warnings": []
+  },
+  "result-040-each-none": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "result-040-none": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "result-040-some": {
+    "errors": [],
+    "warnings": []
+  },
+  "result-050-all": {
+    "errors": [],
+    "warnings": []
+  },
+  "result-050-each": {
+    "errors": [],
+    "warnings": []
+  },
+  "result-050-each-none": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "result-050-none": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "result-050-some": {
+    "errors": [],
+    "warnings": []
+  },
+  "version-unknown": {
+    "errors": [],
+    "warnings": [
+      "HARNESS_VERSION"
+    ]
+  },
+  "version-disjoint": {
+    "errors": [],
+    "warnings": [
+      "HARNESS_VERSION"
+    ]
+  },
+  "version-overlap": {
+    "errors": [],
+    "warnings": []
+  },
+  "version-boundary": {
+    "errors": [],
+    "warnings": []
+  },
+  "version-empty": {
+    "errors": [],
+    "warnings": [
+      "HARNESS_VERSION"
+    ]
+  },
+  "compose-step-key": {
+    "errors": [
+      "COMPOSITION"
+    ],
+    "warnings": []
+  },
+  "agent-empty-map": {
+    "errors": [
+      "ROUTES"
+    ],
+    "warnings": []
+  },
+  "unused-flow-error": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "approval-entry-field": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "approval-resource-text": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "version-tab": {
+    "errors": [],
+    "warnings": [
+      "HARNESS_VERSION"
+    ]
+  },
+  "version-carry": {
+    "errors": [],
+    "warnings": [
+      "HARNESS_VERSION"
+    ]
+  },
+  "version-carry-inclusive": {
+    "errors": [],
+    "warnings": []
+  },
+  "settings-undeclared-empty": {
+    "errors": [
+      "HARNESS_SETTINGS"
+    ],
+    "warnings": []
+  },
+  "shell-prefix-nonword": {
+    "errors": [
+      "HARNESS_UNSUPPORTED"
+    ],
+    "warnings": []
+  },
+  "quorum-unoffered-choice": {
+    "errors": [],
+    "warnings": []
+  },
+  "fanout-return": {
+    "errors": [],
+    "warnings": []
+  },
+  "approval-input-path": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "approval-literal-path": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  },
+  "unused-error-approval": {
+    "errors": [],
+    "warnings": []
+  },
+  "unused-error-call": {
+    "errors": [
+      "MESSAGE_PATH"
+    ],
+    "warnings": []
+  }
+}

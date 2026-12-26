@@ -395,6 +395,8 @@ pub(crate) fn finish(
                 })
             } else if step.get("type").eq_str("approval") {
                 Some("approval")
+            } else if step.get("type").eq_str("wait") {
+                Some("wait")
             } else {
                 None
             };

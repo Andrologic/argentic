@@ -1,4 +1,4 @@
-//! Pure Argentic engine logic for AgSDL 0.3.0 through 0.5.0.
+//! Pure Argentic engine logic for AgSDL 0.3.0, 0.4.0, 0.5.0 and 0.7.0.
 //!
 //! This crate validates and compiles authored documents, and calculates route,
 //! work and human-clock transitions from captured data. The runtime owns I/O,
@@ -17,7 +17,7 @@ pub(crate) mod reader;
 mod resource;
 pub(crate) mod route;
 mod run_input;
-pub use run_input::{accept_run_input, validate_run_input};
+pub use run_input::{accept_launch_input, accept_run_input, validate_run_input};
 pub(crate) mod schema;
 
 /// Whether an AgSDL result media type carries JSON, exactly as the published
@@ -32,16 +32,24 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AGSDL_030: &str = "agsdl-0.3.0";
 pub const AGSDL_040: &str = "agsdl-0.4.0";
 pub const AGSDL_050: &str = "agsdl-0.5.0";
+pub const AGSDL_070: &str = "agsdl-0.7.0";
 pub const RUN_INPUT_PROTOTYPE: &str = "agsdl-prototype-run-input";
-pub const SUPPORTED_CONTRACTS: &[&str] = &[AGSDL_030, AGSDL_040, AGSDL_050, RUN_INPUT_PROTOTYPE];
+pub const SUPPORTED_CONTRACTS: &[&str] = &[
+    AGSDL_030,
+    AGSDL_040,
+    AGSDL_050,
+    AGSDL_070,
+    RUN_INPUT_PROTOTYPE,
+];
 
-/// Exact bundled schema for a published document edition. The experimental
-/// run-input contract is derived in memory and has no separate schema file.
+/// Exact schema used by Argentic (including the legacy 0.5.0 host extension).
+/// The experimental run-input contract is derived in memory.
 pub fn document_schema_json(contract: &str) -> Option<&'static str> {
     match contract {
         AGSDL_030 => Some(schema::DOCUMENT_SCHEMA_JSON),
         AGSDL_040 => Some(schema::DOCUMENT_040_SCHEMA_JSON),
         AGSDL_050 => Some(schema::RUN_INPUT_SCHEMA_JSON),
+        AGSDL_070 => Some(schema::DOCUMENT_070_SCHEMA_JSON),
         _ => None,
     }
 }
@@ -53,7 +61,7 @@ pub fn uses_040_flow(contract: &str) -> bool {
 
 /// Contracts that support declared run input.
 pub fn supports_run_input(contract: &str) -> bool {
-    matches!(contract, AGSDL_050 | RUN_INPUT_PROTOTYPE)
+    matches!(contract, AGSDL_050 | AGSDL_070 | RUN_INPUT_PROTOTYPE)
 }
 
 /// Document contracts understood by the reader and runtime.
@@ -78,7 +86,8 @@ pub use graph::{
 };
 pub use reader::{
     check_source_json, parse_source_json, source_document_tokens_equal, source_json_equal,
-    validate_document_json, validate_document_json_with_budget, validate_source,
+    validate_document_json, validate_document_json_with_budget, validate_portable_document_json,
+    validate_source,
 };
 pub use resource::{
     json_depth, json_string_bytes, message_depth_excess, work_envelope_bytes, work_event_fits,

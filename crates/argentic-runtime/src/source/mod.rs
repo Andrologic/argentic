@@ -67,9 +67,9 @@ pub struct SelectedFile<'a> {
     pub executable: bool,
 }
 
-/// Project format for AgSDL 0.5.0 documents.
+/// Project format for AgSDL 0.4.0, 0.5.0 and 0.7.0 documents.
 pub const PROJECT_FORMAT_2: &str = project::FORMAT_2;
-/// Portable archive format for AgSDL 0.5.0 projects.
+/// Portable archive format for these projects.
 pub const ARCHIVE_FORMAT_2: &str = archive::FORMAT_2;
 /// Legacy project manifest for the AgSDL declared run-input experiment.
 pub const RUN_INPUT_PROJECT_FORMAT: &str = "agsdl-project-prototype-run-input";

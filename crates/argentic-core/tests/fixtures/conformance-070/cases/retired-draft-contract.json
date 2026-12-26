@@ -1,0 +1,10 @@
+{
+  "contract": "agsdl-0.6.0",
+  "id": "retired-draft-contract",
+  "agents": {
+    "a": {
+      "harness": "example",
+      "permissions": "read-only"
+    }
+  }
+}

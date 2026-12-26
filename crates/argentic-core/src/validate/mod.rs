@@ -10,7 +10,9 @@
 //! as are selection and resource walks over author-controlled depth.
 //! [`Internal`] stands for an exception other than `ModuleError` in the JS
 //! code; none is reachable from a shape-valid document and pinned schemas.
+mod approval;
 pub(crate) mod permissions;
+mod versions;
 
 use super::{
     exact::{
@@ -331,6 +333,58 @@ impl Report {
         self.add("error", code, path.to_owned(), message, None);
     }
 
+    /// Attach uses of a composition to diagnostics found before expansion.
+    /// Reinsert through add so deduplication and output limits still apply.
+    fn expand_body_diagnostics(&mut self, graph: &Graph<'_>) -> Result<(), Internal> {
+        if !self.current_edition
+            || self.diagnostics.is_empty()
+            || graph.composes.len() == 0
+            || self.limited
+        {
+            return Ok(());
+        }
+        let mut uses: HashMap<&str, Vec<String>> = HashMap::new();
+        graph.work(graph.composes.len() * 4)?;
+        for addr in sorted_addresses(graph.composes.keys()) {
+            if let Some(scope) = graph.composes.get(&addr).and_then(|c| c.child) {
+                if let Some(body) = graph.scopes[scope].composition.as_deref() {
+                    graph.bytes(128 + addr.len())?;
+                    uses.entry(body).or_default().push(addr);
+                }
+            }
+        }
+        self.seen.clear();
+        self.diagnostic_bytes = 0;
+        for item in std::mem::take(&mut self.diagnostics) {
+            let mut parts = item.path.splitn(6, '/');
+            let body = parts.nth(1) == Some("compositions");
+            let addresses = parts.next().and_then(|name| uses.get(name));
+            let steps = parts.next() == Some("steps");
+            if let (true, Some(addresses), Some(name)) = (
+                body && steps && item.step.is_none(),
+                addresses,
+                parts.next(),
+            ) {
+                for addr in addresses {
+                    if self.limited {
+                        break;
+                    }
+                    graph.work(32 + addr.len())?;
+                    self.add(
+                        item.severity,
+                        item.code,
+                        item.path.clone(),
+                        item.message.clone(),
+                        expanded(&format!("{addr}/{name}")),
+                    );
+                }
+            } else {
+                self.add(item.severity, item.code, item.path, item.message, item.step);
+            }
+        }
+        Ok(())
+    }
+
     fn value_problem(
         &mut self,
         code: &'static str,
@@ -447,7 +501,7 @@ pub(crate) fn check_module_with_budget(
     module: Value,
     budget: &SourceBudget,
 ) -> Result<Value, ReadError> {
-    let problems = schema::check_edition_shape(&module, true, budget)?;
+    let problems = schema::check_edition_shape(&module, true, budget, schema::Profile::Portable)?;
     if let Some((at, message)) = problems.first() {
         let at = if at.is_empty() { "/" } else { at.as_str() };
         return Err(ModuleError {
@@ -483,8 +537,17 @@ pub(crate) fn validate_document_with_budget(
     modules: &ModuleMap,
     budget: &SourceBudget,
 ) -> Result<Report, Internal> {
+    validate_with_profile(document, modules, budget, schema::Profile::Argentic)
+}
+
+pub(crate) fn validate_with_profile(
+    document: &Value,
+    modules: &ModuleMap,
+    budget: &SourceBudget,
+    profile: schema::Profile,
+) -> Result<Report, Internal> {
     let mut report = Report::with_budget(budget);
-    if let Err(error) = validate_into(document, modules, &mut report) {
+    if let Err(error) = validate_into(document, modules, &mut report, profile) {
         if let Some(pointer) = error.limit_pointer {
             report.error_at(GRAPH_LIMIT_CODE, &pointer, error.message);
         } else {
@@ -498,6 +561,7 @@ fn validate_into(
     document: &Value,
     modules: &ModuleMap,
     report: &mut Report,
+    profile: schema::Profile,
 ) -> Result<(), Internal> {
     let contract = member(Some(document), "contract").and_then(Value::as_str);
     report.report_contract = crate::SUPPORTED_CONTRACTS
@@ -505,7 +569,7 @@ fn validate_into(
         .copied()
         .find(|&edition| Some(edition) == contract);
     report.current_edition = contract.is_some_and(crate::uses_040_flow);
-    let problems = schema::check_edition_shape(document, false, &report.budget)?;
+    let problems = schema::check_edition_shape(document, false, &report.budget, profile)?;
     if !problems.is_empty() {
         for (at, message) in problems {
             report.error_at("SHAPE", &at, message);
@@ -774,6 +838,7 @@ fn repr_part(part: &PointerPart) -> String {
     match part {
         PointerPart::Key(name) => repr_str(name),
         PointerPart::Index(index) => index.to_string(),
+        PointerPart::EachItem => "*".to_owned(),
         PointerPart::Number(token) => number_excerpt(token.raw()),
     }
 }
@@ -793,6 +858,25 @@ fn expanded(addr: &str) -> Option<Vec<String>> {
     } else {
         Some(parts.into_iter().map(str::to_owned).collect())
     }
+}
+
+/// The author of a route can be an enclosing composition even when the
+/// output was supplied by a nested body.
+fn route_step(graph: &Graph<'_>, edge: &Edge<'_>) -> Option<Vec<String>> {
+    let [PointerPart::Key(first), PointerPart::Key(owner), _, PointerPart::Key(step), ..] =
+        edge.pointer.as_slice()
+    else {
+        return None;
+    };
+    if first != "compositions" {
+        return None;
+    }
+    let mut scope = &graph.scopes[graph.nodes.get(&edge.src)?.scope];
+    while scope.composition.as_ref() != Some(owner) {
+        let name = scope.compose.as_ref()?;
+        scope = &graph.scopes[graph.composes.get(name)?.parent];
+    }
+    expanded(&super::graph::address(&scope.prefix, step))
 }
 
 /// `scope_member(addr, prefix)`.
@@ -916,7 +1000,7 @@ fn part_text(part: &PointerPart) -> Option<&str> {
 /// `valueschema.is_index(part)`: an integer-valued number.
 fn is_index(part: Option<&PointerPart>) -> bool {
     match part {
-        Some(PointerPart::Index(_)) => true,
+        Some(PointerPart::Index(_) | PointerPart::EachItem) => true,
         Some(PointerPart::Number(token)) => is_integer_number(Num::Token(token)),
         _ => false,
     }
@@ -1229,7 +1313,7 @@ impl<'a, 'r> Checker<'a, 'r> {
             ),
             Some(step) => {
                 let kind = text(required(object(step, "step")?, "type")?, "type")?;
-                if kind == "join" {
+                if matches!(kind, "join" | "wait") {
                     self.report.error(
                         "ROUTES",
                         &with(at, [key("entry")]),
@@ -1475,6 +1559,12 @@ impl<'a, 'r> Checker<'a, 'r> {
                         .to_owned(),
                 );
             }
+        } else if kind == "agent" && map.is_some_and(|map| map.len() == 0) {
+            self.report.error(
+                "ROUTES",
+                &next_at,
+                "an agent routing by choice offers at least one choice".to_owned(),
+            );
         } else if kind == "approval" {
             if next.is_none() || matches!(next, Some(Value::Object(map)) if map.len() == 0) {
                 self.report.error(
@@ -1602,7 +1692,7 @@ impl<'a, 'r> Checker<'a, 'r> {
                     ),
                     Some(found) => {
                         let kind = text(required(object(found, "step")?, "type")?, "type")?;
-                        let silent = kind == "call" || kind == "join";
+                        let silent = matches!(kind, "call" | "join" | "wait");
                         if item.message.is_some() && silent {
                             self.report.error(
                                 "ROUTES",
@@ -1862,6 +1952,7 @@ impl<'a, 'r> Checker<'a, 'r> {
         let doc: &'a Object = self.doc;
         let compositions: &'a Object = self.compositions;
         let mut scopes: Vec<(Option<String>, Graph<'a>)> = Vec::new();
+        let mut unused_handler = None;
         let mut local_budget = ExpansionBudget::new(&self.report.budget);
         let mut covered: OrderedSet<String> = OrderedSet::new();
         if let Some(flow) = doc.get("flow") {
@@ -1880,6 +1971,12 @@ impl<'a, 'r> Checker<'a, 'r> {
                     }
                 }
                 covered = Graph::flow_error_covered(doc, &members, &initial_budget)?;
+                if self.report.current_edition && covered.is_empty() {
+                    if let (Some(route), Some(entry)) = (flow.get("onError"), &initial.root) {
+                        unused_handler =
+                            Some((route, initial.reachable(entry, &OrderedSet::new())?));
+                    }
+                }
                 scopes.push((
                     None,
                     Graph::for_scope(doc, None, Some(covered.clone()), &mut local_budget)?,
@@ -1990,12 +2087,13 @@ impl<'a, 'r> Checker<'a, 'r> {
                 )?);
             }
         }
-        for (index, graph) in graphs.iter().enumerate() {
+        for (index, graph) in graphs.iter_mut().enumerate() {
             if self.report.limited {
                 break;
             }
             graph.work(graph.nodes.len() * 4 + graph.edges.len() * 3)?;
             if index == 0 && has_flow {
+                self.report.expand_body_diagnostics(graph)?;
                 for use_addr in sorted_addresses(graph.composes.keys()) {
                     let compose = graph.composes.get(&use_addr).expect("compose");
                     if compose.child.is_none() {
@@ -2042,11 +2140,20 @@ impl<'a, 'r> Checker<'a, 'r> {
                 self.record_uses(graph);
             }
             self.record_choices(graph);
-            self.check_selections(graph, &infos)?;
+            let handler = unused_handler
+                .as_ref()
+                .filter(|_| index == 0 && has_flow)
+                .map(|(route, reached)| (*route, reached));
+            graph.with_deliveries(handler, |deliveries| {
+                self.check_selections(deliveries, &infos)?;
+                if self.report.limited {
+                    return Ok(());
+                }
+                self.check_missions(deliveries)
+            })?;
             if self.report.limited {
                 break;
             }
-            self.check_missions(graph)?;
             self.check_shared_instances(graph, &infos, &mut budget)?;
         }
         Ok(())
@@ -2105,7 +2212,7 @@ impl<'a, 'r> Checker<'a, 'r> {
         if edge.kind == RouteKind::Error {
             return Ok(Ok(Some(false)));
         }
-        let node = graph.node_at(&edge.src)?;
+        let node = graph.node_at(edge.producer())?;
         if node.kind == "agent" && node.agent.is_none() {
             return Ok(Ok(None));
         }
@@ -2215,7 +2322,7 @@ impl<'a, 'r> Checker<'a, 'r> {
             if !missing.is_empty() && missing.len() < edges.len() {
                 let mut sources = HashSet::new();
                 for &edge in &missing {
-                    sources.insert(graph.node_at(&graph.edges[edge].src)?.name.clone());
+                    sources.insert(graph.node_at(graph.edges[edge].producer())?.name.clone());
                 }
                 let mut sources: Vec<_> = sources.into_iter().collect();
                 sort_utf16(&mut sources);
@@ -2236,7 +2343,7 @@ impl<'a, 'r> Checker<'a, 'r> {
 
     fn check_selections(
         &mut self,
-        graph: &Graph<'a>,
+        graph: &mut Graph<'a>,
         infos: &OrderedMap<String, LocalJoin>,
     ) -> Result<(), Internal> {
         self.check_instruction_fanouts(graph)?;
@@ -2271,7 +2378,7 @@ impl<'a, 'r> Checker<'a, 'r> {
                                 "MESSAGE_PATH",
                                 &at,
                                 reason,
-                                expanded(&edge.src),
+                                expanded(&target.addr),
                             );
                         }
                     }
@@ -2288,7 +2395,7 @@ impl<'a, 'r> Checker<'a, 'r> {
                         "MESSAGE_PATH",
                         &with(&edge.pointer, [key("each")]),
                         reason,
-                        expanded(&edge.src),
+                        route_step(graph, edge),
                     );
                 }
             }
@@ -2298,7 +2405,7 @@ impl<'a, 'r> Checker<'a, 'r> {
             if let Some(Value::Object(prompt)) = member(Some(message), "prompt") {
                 if let Some(path) = prompt.get("from") {
                     let at = with(&edge.pointer, [key("message"), key("prompt"), key("from")]);
-                    let source = graph.node_at(&edge.src)?;
+                    let source = graph.node_at(edge.producer())?;
                     let parts = path_parts(path, graph)?;
                     let allowed = (source.kind == "agent" && parts_are(&parts, &["instructions"]))
                         || (source.kind == "join"
@@ -2314,13 +2421,17 @@ impl<'a, 'r> Checker<'a, 'r> {
                             "MESSAGE_PATH",
                             &at,
                             "a prompt selects only the instructions of an agent or of a join branch, or an element of instructions in a fan-out".to_owned(),
-                            expanded(&edge.src),
+                            route_step(graph, edge),
                         );
                     } else if let Some(reason) =
                         self.selection_problem(graph, infos, index, parts, true)?
                     {
-                        self.report
-                            .error_step("MESSAGE_PATH", &at, reason, expanded(&edge.src));
+                        self.report.error_step(
+                            "MESSAGE_PATH",
+                            &at,
+                            reason,
+                            route_step(graph, edge),
+                        );
                     }
                 }
             }
@@ -2340,7 +2451,7 @@ impl<'a, 'r> Checker<'a, 'r> {
                             [key("message"), key("resources"), key(name), key("from")],
                         ),
                         reason,
-                        expanded(&edge.src),
+                        route_step(graph, edge),
                     );
                 }
             }
@@ -2433,14 +2544,14 @@ impl<'a, 'r> Checker<'a, 'r> {
                 };
             }
             let mut next = path_parts(each, graph)?;
-            next.push(PointerPart::Index(0));
+            next.push(PointerPart::EachItem);
             next.extend(path[1..].iter().cloned());
             return Ok(Tail(index, next, false));
         }
         if edge.kind == RouteKind::Error {
             return Ok(Done(error_path_problem(path)));
         }
-        let node = graph.node_at(&edge.src)?;
+        let node = graph.node_at(edge.producer())?;
         match node.kind {
             "agent" => {
                 let Some(agent) = self.agent_of(node) else {
@@ -2451,9 +2562,10 @@ impl<'a, 'r> Checker<'a, 'r> {
                     if !member(Some(agent), "instructs").is_some_and(truthy) {
                         return say(format!("agent '{agent_name}' does not instruct"));
                     }
-                    if edge
-                        .each
-                        .is_some_and(|each| is_single_path(each, "instructions"))
+                    if edge.list_instructions
+                        || edge
+                            .each
+                            .is_some_and(|each| is_single_path(each, "instructions"))
                     {
                         if path.len() > 1 && !is_index(path.get(1)) {
                             return say(
@@ -2608,7 +2720,23 @@ impl<'a, 'r> Checker<'a, 'r> {
                         },
                     ));
                 }
+                if self.report.current_edition
+                    && part_is(path.get(1), "prompt")
+                    && path.len() > 2
+                    && !is_index(path.get(2))
+                {
+                    return say("a prompt is text or a list of content sources".into());
+                }
                 if part_is(path.get(1), "resources") && path.len() > 2 {
+                    if self.report.current_edition {
+                        return Ok(Done(self.received_resource_problem(
+                            graph,
+                            node,
+                            &path[2],
+                            &path[3..],
+                            infos,
+                        )?));
+                    }
                     if let Some(names) = self.received_resources(graph, &node.addr, infos)? {
                         if !part_text(&path[2]).is_some_and(|name| names.contains(name)) {
                             return say(format!(
@@ -2687,9 +2815,19 @@ impl<'a, 'r> Checker<'a, 'r> {
                 if part_is(rest.first(), "error") {
                     let decl = node.decl.expect("join step");
                     if !decl.contains_key("quorum") && !is_text(decl.get("failures"), "keep") {
-                        return say(
-                            "only a quorum or failures: \"keep\" keeps a failed branch".to_owned()
-                        );
+                        // A normal branch ending in a wait can preserve an
+                        // already handled error as its successful output.
+                        let incoming = graph.incoming(&node.addr)?;
+                        let mut producers =
+                            Self::branch_producers(graph, incoming, info, branch)?.peekable();
+                        if producers.peek().is_none()
+                            || producers.any(|(_, edge)| edge.kind != RouteKind::Error)
+                        {
+                            return say(
+                                "only a quorum or failures: \"keep\" keeps a failed branch"
+                                    .to_owned(),
+                            );
+                        }
                     }
                     return Ok(Done(error_path_problem(rest)));
                 }
@@ -2749,7 +2887,7 @@ impl<'a, 'r> Checker<'a, 'r> {
                 names.insert("error".to_owned());
                 continue;
             }
-            let node = graph.node_at(&edge.src)?;
+            let node = graph.node_at(edge.producer())?;
             match node.kind {
                 "agent" => {
                     let Some(agent) = self.agent_of(node) else {
@@ -2804,7 +2942,7 @@ impl<'a, 'r> Checker<'a, 'r> {
             .iter()
             .map(|&i| (i, &graph.edges[i]))
             .filter(move |(_, edge)| {
-                edge.kind == RouteKind::Normal
+                edge.normal_route()
                     && scope_member(&edge.src, &info.prefix).is_some_and(|local| {
                         info.branches
                             .get(branch)
@@ -2858,9 +2996,12 @@ impl<'a, 'r> Checker<'a, 'r> {
                 _ => Ok(None),
             };
         }
-        let node = graph.node_at(&edge.src)?;
+        let node = graph.node_at(edge.producer())?;
         match node.kind {
             "agent" => {
+                if edge.list_instructions && parts_are(path, &["instructions"]) {
+                    return kind("array");
+                }
                 if matches!(part_text(head), Some("text" | "choice" | "instructions")) {
                     return kind("string");
                 }
@@ -2984,12 +3125,19 @@ impl<'a, 'r> Checker<'a, 'r> {
                     return Ok(None);
                 };
                 let first = self.declared_kind(graph, first, rest, infos, memo)?;
-                for (index, _) in producers {
-                    if self.declared_kind(graph, index, rest, infos, memo)? != first {
-                        return Ok(None);
-                    }
+                let strict = self.report.report_contract == Some(crate::AGSDL_070);
+                if strict && first.as_deref().is_some_and(|kind| kind != "array") {
+                    return Ok(first);
                 }
-                Ok(first)
+                let mut same = true;
+                for (index, _) in producers {
+                    let kind = self.declared_kind(graph, index, rest, infos, memo)?;
+                    if strict && kind.as_deref().is_some_and(|kind| kind != "array") {
+                        return Ok(kind);
+                    }
+                    same &= kind == first;
+                }
+                Ok(if same { first } else { None })
             }
             _ => Ok(None),
         }
@@ -3029,11 +3177,18 @@ impl<'a, 'r> Checker<'a, 'r> {
         )
     }
 
-    fn check_instruction_fanouts(&mut self, graph: &Graph<'a>) -> Result<(), Internal> {
+    fn check_instruction_fanouts(&mut self, graph: &mut Graph<'a>) -> Result<(), Internal> {
+        if !graph.edges.iter().any(|edge| {
+            edge.each
+                .is_some_and(|each| is_single_path(each, "instructions"))
+        }) {
+            return Ok(());
+        }
+        let strict = self.report.report_contract == Some(crate::AGSDL_070);
         let mut routes: OrderedMap<(String, RouteKind, Option<String>), Vec<usize>> =
             OrderedMap::new();
         for (index, edge) in graph.edges.iter().enumerate() {
-            let group = (edge.src.clone(), edge.kind, edge.key.clone());
+            let group = (edge.producer().to_owned(), edge.kind, edge.key.clone());
             match routes.get_mut(&group) {
                 Some(list) => list.push(index),
                 None => routes.set(group, vec![index]),
@@ -3048,8 +3203,9 @@ impl<'a, 'r> Checker<'a, 'r> {
                 continue;
             }
             for &index in edges {
+                graph.edges[index].list_instructions = strict;
                 let edge = &graph.edges[index];
-                if instructions(edge) {
+                if instructions(edge) && (edge.message.is_none() || !strict) {
                     continue;
                 }
                 let target = graph.node_at(&edge.dst)?;
@@ -3061,7 +3217,7 @@ impl<'a, 'r> Checker<'a, 'r> {
                     }),
                 };
                 if uses {
-                    let source = graph.node_at(&edge.src)?;
+                    let source = graph.node_at(edge.producer())?;
                     self.report.error_step(
                         "MESSAGE_PATH",
                         &edge.pointer,
@@ -3069,7 +3225,7 @@ impl<'a, 'r> Checker<'a, 'r> {
                             "this route fans out over the instructions of '{}', so they are a list; '{}' cannot receive them as one prompt",
                             source.name, target.name
                         ),
-                        expanded(&edge.src),
+                        route_step(graph, edge),
                     );
                 }
             }
@@ -3246,22 +3402,40 @@ impl<'a, 'r> Checker<'a, 'r> {
                 continue;
             }
             graph.work(infos.len())?;
-            let closing: OrderedSet<String> = infos
-                .iter()
-                .filter(|(_, info)| {
-                    scope_member(&edge.src, &info.prefix) == Some(info.origin.as_str())
-                        && scope_member(&edge.dst, &info.prefix)
-                            .is_some_and(|local| info.fanout.contains(local))
-                })
-                .map(|(addr, _)| addr.clone())
-                .collect();
+            let mut members = None;
+            for info in infos.values() {
+                let Some(branch) = scope_member(&edge.dst, &info.prefix) else {
+                    continue;
+                };
+                if scope_member(&edge.src, &info.prefix) == Some(info.origin.as_str())
+                    && info.fanout.contains(branch)
+                {
+                    // A path that escapes a joined branch (including a retry
+                    // of the fork) no longer runs once per input element.
+                    let branch = info.branches.get(branch).expect("fan-out branch");
+                    graph.work(graph.nodes.len())?;
+                    let members = members.get_or_insert_with(OrderedSet::new);
+                    for addr in graph.nodes.keys() {
+                        if scope_member(addr, &info.prefix)
+                            .is_some_and(|local| branch.contains(local))
+                        {
+                            graph.bytes(96 + addr.len() * 3)?;
+                            members.insert(addr.clone());
+                        }
+                    }
+                }
+            }
+            let members = match members {
+                Some(members) => members,
+                None => graph.reachable(&edge.dst, &OrderedSet::new())?,
+            };
             let limit = non_null(edge.fanout.and_then(|fanout| fanout.get("max")));
             graph.work(limit.map_or(0, numeric_size).div_ceil(8))?;
             let decimal_limit = limit
                 .and_then(Value::as_number)
                 .map(|number| decimal_v030(Num::Token(number)));
             let source = graph.node_at(&edge.src)?;
-            for member_addr in sorted_addresses(&graph.reachable(&edge.dst, &closing)?) {
+            for member_addr in sorted_addresses(&members) {
                 let node = graph.node_at(&member_addr)?;
                 let visits = non_null(node.decl.and_then(|decl| decl.get("maxVisits")));
                 if let Some(visits) = visits.filter(|_| !bounded.contains(&member_addr)) {
@@ -3394,6 +3568,17 @@ impl<'a, 'r> Checker<'a, 'r> {
             };
             let module = object(module, "module")?;
             let harness = text(required(module, "name")?, "module name")?;
+            if let Some(request) = agent.get("harnessVersion").and_then(Value::as_str) {
+                let coverage = text(required(module, "harnessVersions")?, "harnessVersions")?;
+                let at = with(&parts, [key("harnessVersion")]);
+                self.report
+                    .budget
+                    .work(request.len() + coverage.len(), &path_pointer(&at))?;
+                if let Some(warning) = versions::warning(request, coverage) {
+                    self.report
+                        .warning_step("HARNESS_VERSION", &at, warning, None);
+                }
+            }
             let usage = self.uses.get(name).expect("agent usage");
             let (usage_new, usage_steer) = (usage.new, usage.steer);
             let mut used: Vec<(String, Vec<PointerPart>)> = Vec::new();
@@ -3741,7 +3926,7 @@ fn path_allocation(path: &[PointerPart]) -> usize {
         .map(|part| {
             32 + match part {
                 PointerPart::Key(key) => key.len(),
-                PointerPart::Index(_) => 0,
+                PointerPart::Index(_) | PointerPart::EachItem => 0,
                 PointerPart::Number(number) => number.raw().len(),
             }
         })
@@ -3762,6 +3947,7 @@ fn parts_identity(parts: &[PointerPart]) -> String {
         .map(|part| match part {
             PointerPart::Key(name) => quote(name),
             PointerPart::Index(index) => index.to_string(),
+            PointerPart::EachItem => "*".to_owned(),
             PointerPart::Number(token) => token.raw().to_owned(),
         })
         .collect();

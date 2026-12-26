@@ -105,6 +105,12 @@ impl<K: Eq + Hash + Clone, V> OrderedMap<K, V> {
         self.values.push(value);
     }
 
+    pub(crate) fn pop(&mut self) -> Option<V> {
+        let key = self.keys.pop()?;
+        self.index.remove(&key);
+        self.values.pop()
+    }
+
     pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
