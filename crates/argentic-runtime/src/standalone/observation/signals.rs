@@ -7,15 +7,15 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::Instant};
 
 #[derive(Default)]
 pub(in crate::standalone) struct Signals {
     pub(in crate::standalone) committed: Arc<Notify>,
     waiting: Mutex<BTreeMap<String, Vec<Arc<Interest>>>>,
-    // The elected reader leaves this flag set if cancelled between taking
-    // a commit hint and dispatching it. Its successor then retries the read.
-    pending: tokio::sync::Mutex<bool>,
+    // A cancelled reader passes the commit hint and its original deadline
+    // to the next reader, even if several disconnect before dispatch.
+    pending: tokio::sync::Mutex<Option<Instant>>,
 }
 
 struct Interest {
@@ -96,11 +96,16 @@ impl Signals {
     async fn drive(&self, pool: &SqlitePool) {
         let mut pending = self.pending.lock().await;
         loop {
-            if !*pending {
-                self.committed.notified().await;
-                *pending = true;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let deadline = match *pending {
+                Some(deadline) => deadline,
+                None => {
+                    self.committed.notified().await;
+                    let deadline = Instant::now() + Duration::from_millis(10);
+                    *pending = Some(deadline);
+                    deadline
+                }
+            };
+            tokio::time::sleep_until(deadline).await;
             if self.dispatch(pool).await.is_err() {
                 // Let the regular per-run read return a scoped failure, if any.
                 for interest in self
@@ -113,7 +118,7 @@ impl Signals {
                     interest.changed.notify_one();
                 }
             }
-            *pending = false;
+            *pending = None;
         }
     }
 }
@@ -198,18 +203,26 @@ mod tests {
         let signals = Signals::default();
         let idle = signals.listen("idle", "1", "initial");
         let behind = signals.listen("busy", "1", "initial");
-        let first = signals.listen("idle", "1", "initial");
         signals.committed.notify_one();
-        // Cancel after consuming the only hint and before the coalescing
-        // timer fires. No journal change or polling fallback can help here.
-        assert!(first.wait(&pool).now_or_never().is_none());
-        drop(first);
-        assert!(*signals.pending.try_lock().unwrap());
+        // Only the first reader can consume the hint. Each successor must
+        // keep its deadline instead of starting another coalescing window.
+        tokio::time::pause();
+        let deadline = Instant::now() + Duration::from_millis(10);
+        for _ in 0..3 {
+            let reader = signals.listen("idle", "1", "initial");
+            assert!(reader.wait(&pool).now_or_never().is_none());
+            drop(reader);
+            assert_eq!(*signals.pending.try_lock().unwrap(), Some(deadline));
+            tokio::time::advance(Duration::from_millis(3)).await;
+        }
+        tokio::time::resume();
         tokio::time::timeout(Duration::from_secs(5), behind.wait(&pool))
             .await
             .expect("another waiter must dispatch the retained commit");
-        assert!(!*signals.pending.try_lock().unwrap());
+        assert!(signals.pending.try_lock().unwrap().is_none());
         assert!(idle.interest.changed.notified().now_or_never().is_none());
+        drop((idle, behind));
+        assert!(signals.waiting.lock().unwrap().is_empty());
         pool.close().await;
     }
 }
