@@ -59,6 +59,13 @@ class ToolHistoryTests(unittest.TestCase):
             (1, "reused"): ("executed", 7, False),
         })
 
+    def test_replayed_first_exchange_does_not_steal_second_call_result(self):
+        self.turns[1]["tool_calls"]["second"]["arguments"] = {"command": "python3 verify.py"}
+        observations = ToolObservations(None)
+        observations.observe(self.history[:2] * 2, self.turns)
+        self.assertTrue(observations.incomplete)
+        self.assertNotIn((1, "reused"), observations.replies)
+
 
 if __name__ == "__main__":
     unittest.main()

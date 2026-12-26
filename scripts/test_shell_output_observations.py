@@ -106,6 +106,26 @@ class ShellOutputObservationsTest(unittest.TestCase):
                 self.assertEqual(summary["actions"], {"executed": 1, "unknown": 1})
                 self.assertFalse(trace.shell_signals[(0, "shell-1")][0])
 
+    def test_excerpt_matches_native_byte_and_field_contract(self):
+        from real_model_observations import valid_excerpt
+
+        request = {"output_id": "capture-1", "stream": "stdout", "find": "ok"}
+        page = {"text": "ok", "output_id": "capture-1", "stream": "stdout",
+                "offset": 4, "next_offset": None, "capture_limited": False}
+        self.assertTrue(valid_excerpt(request, page))
+        large = "é" * 256
+        self.assertTrue(valid_excerpt(request, page | {"text": "ok" + large[1:], "previous_output_id": "older"}))
+        self.assertFalse(valid_excerpt(request | {"find": large}, page | {"text": large}))
+        for bad_request in (
+                request | {"find": None}, request | {"extra": True},
+                request | {"offset": -1}, request | {"offset": 2**64}):
+            self.assertFalse(valid_excerpt(bad_request, page))
+        for bad_page in (
+                page | {"extra": True}, page | {"output_error": "lost"},
+                page | {"text": "x" * 257}, page | {"text": "\ud800"}):
+            self.assertFalse(valid_excerpt(request, bad_page))
+        self.assertFalse(valid_excerpt(request, page | {"next_offset": 2**64}))
+
 
 if __name__ == "__main__":
     unittest.main()

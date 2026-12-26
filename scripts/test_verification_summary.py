@@ -1,6 +1,10 @@
 """Offline tests for the real-model verification summary."""
 
 import importlib.util
+import json
+import subprocess
+import tempfile
+from hashlib import sha256
 from pathlib import Path
 import sys
 import unittest
@@ -11,9 +15,39 @@ sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location("summarize_real_models", SCRIPT)
 SUMMARY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SUMMARY)
+from real_model_cases import VERIFICATION_PROBE
+from real_model_observations import check_files
 
 
 class VerificationSummaryTests(unittest.TestCase):
+    def test_receipt_states_and_legacy_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in VERIFICATION_PROBE.files.items():
+                (root / name).write_text(text)
+            self.assertEqual(check_files(VERIFICATION_PROBE, root), (True, "missing"))
+            digest = sha256((root / "calc.py").read_bytes()).hexdigest()
+            for value, expected in (("bad", "invalid"), ("0" * 64, "stale"), (digest, "current")):
+                (root / "receipt.txt").write_text(value)
+                self.assertEqual(check_files(VERIFICATION_PROBE, root), (True, expected))
+        old = {"observations": {"verification": {"receipt_current": False}}}
+        self.assertEqual(SUMMARY.verification_cells({0: old})[2], "not_current 1")
+
+    def test_archive_cli_skips_probes_invalid_trials_and_reference_replays(self):
+        verification = {"calls": ["passed"], "evidence": "passed", "receipt_current": True}
+        trial = {"observations": {"verification": verification}}
+        rows = [{"type": "protocol"}, {"type": "probe", "case": "sample"},
+                {"type": "trial", "model": "m", "phase": "main", "live": trial, "reference": trial},
+                {"type": "trial", "model": "m", "version": "test", **trial},
+                {"type": "trial", "model": "m", "version": "test", "verdict": "invalid", **trial}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "archive.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            report = subprocess.check_output([sys.executable, "-B", SCRIPT, path], text=True)
+        self.assertEqual(report.count("current 1"), 2)
+        self.assertIn("| m | main |", report)
+        self.assertIn("| m | test |", report)
+
     def test_separates_final_call_evidence_and_receipt_freshness(self):
         attempts = {
             ("other", 1): {"observations": None},

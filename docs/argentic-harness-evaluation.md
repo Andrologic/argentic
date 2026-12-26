@@ -367,8 +367,21 @@ indiquer le statut affiché dans une sortie complète. La commande reste
 classée `compound`. Les régressions Python se lancent hors ligne avec
 `python3 -B -m unittest discover -s scripts -p 'test_*.py'`.
 
+La sonde `--case verify-current` se sélectionne explicitement, hors des
+vingt tâches historiques et des huit essais ciblés. Elle vérifie que les
+deux scripts restent intacts et que le reçu correspond au calcul fourni.
+Le reçu seul ne prouve pas que le harnais a observé un appel.
+
+Pour relire une archive, utiliser par exemple
+`python3 -B scripts/summarize-real-models.py docs/audit-harnais/campagne-reponses.jsonl`.
+La synthèse retient les observations instrumentées des essais directs,
+écarte les essais invalides et les relectures de référence, et conserve
+les verdicts historiques. Un ancien reçu marqué faux reste `not_current`.
+Les nouvelles observations distinguent un reçu absent (`missing`),
+mal formé (`invalid`), périmé (`stale`) ou à jour (`current`).
+
 En CI, les suites complètes Linux ARM64 et x86-64 exécutent les vingt vérificateurs avec
-Rust 1.97.1 et pytest 8.4.2, puis contrôle le relais et le binaire avec
+Rust 1.97.1 et pytest 8.4.2, puis contrôlent le relais et le binaire avec
 les trois fournisseurs simulés. L’étape échoue si un cas est ignoré ou si
 moins de vingt cas passent. Les exemples des vérificateurs sont préparés
 par le banc et ne mesurent pas la capacité d’un modèle à résoudre les tâches.

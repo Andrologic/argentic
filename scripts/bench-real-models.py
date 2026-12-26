@@ -683,13 +683,18 @@ class Gateway(BaseHTTPRequestHandler):
                 turn["text"] = turn.get("text", "") + text
             for call in delta.get("tool_calls") or []:
                 function = call.get("function") or {}
+                index = call.get("index", 0)
                 entry = turn.setdefault("tool_calls", {}).setdefault(
-                    call.get("index", 0), {"id": "", "name": "", "arguments": ""},
+                    index, {"id": "", "name": "", "arguments": ""},
                 )
-                for key, value in (("id", call.get("id")), ("name", function.get("name")),
-                                   ("arguments", function.get("arguments"))):
-                    if value:
-                        entry[key] += value
+                # Mirror Chat Completions: keep the first ID and accept either
+                # incremental name fragments or a repeated accumulated prefix.
+                if not entry["id"] and call.get("id"):
+                    entry["id"] = call["id"]
+                if name := function.get("name"):
+                    entry["name"] += name.removeprefix(entry["name"])
+                if arguments := function.get("arguments"):
+                    entry["arguments"] += arguments
         kind = event.get("type")
         if kind in ("response.completed", "response.incomplete"):
             snapshot = response.get("output")
@@ -703,14 +708,22 @@ class Gateway(BaseHTTPRequestHandler):
             item = event.get("item", {})
             if item.get("type") in ("function_call", "custom_tool_call"):
                 index = event.get("output_index", 0)
-                turn.setdefault("tool_calls", {})[index] = {
-                    "id": item.get("call_id"), "name": item["name"],
-                    "arguments": item.get("arguments", item.get("input", "")),
-                }
+                entry = turn.setdefault("tool_calls", {}).setdefault(
+                    index, {"id": "", "name": "", "arguments": ""},
+                )
+                if item.get("call_id"):
+                    entry["id"] = item["call_id"]
+                if item.get("name"):
+                    entry["name"] = item["name"]
+                arguments = item.get("arguments", item.get("input"))
+                if arguments:
+                    entry["arguments"] = arguments
         elif kind in ("response.function_call_arguments.delta", "response.custom_tool_call_input.delta"):
             calls = turn.get("tool_calls", {})
             if (index := event.get("output_index", 0)) in calls:
                 calls[index]["arguments"] += event.get("delta", "")
+        if turn.get("tool_calls"):
+            turn["tool_calls"] = dict(sorted(turn["tool_calls"].items()))
         if kind in ("response.failed", "error") or (
             turn.get("path") == CHAT and event.get("error") is not None
         ):
@@ -1216,13 +1229,18 @@ def check_public_response(public, output, events):
     """Compare the public accepted turn with the independently reconstructed delivery."""
     from real_model_observations import delivery
 
-    if isinstance(output, str):
-        output = json.loads(output)
-    details, final, _, _ = delivery(events, output, True)
+    def exact_json(raw):
+        # A tagged number cannot compare equal to a boolean or lose precision.
+        def number(token):
+            return ("number", token)
+        return json.loads(raw, parse_int=number, parse_float=number)
+
+    output = exact_json(output if isinstance(output, str) else json.dumps(output))
+    details, final, _, _ = delivery(events, output, True, decode_results=exact_json)
     finished_by = "submit" if details["finished_by"] == "submit" else "turnEnded"
     if (public is None or public["finishedBy"] != finished_by
             or public["text"] != (final or None)
-            or {key: json.loads(raw) for key, raw in public["results"].items()} != output["results"]):
+            or {key: exact_json(raw) for key, raw in public["results"].items()} != output["results"]):
         raise ValueError("Host response disagrees with the accepted turn")
 
 
@@ -1700,6 +1718,21 @@ def check_accepted_answer():
 
     public = {"finishedBy": "submit", "text": "x\ny", "results": {"report": json.dumps("wrong")}}
     check_public_response(public, json.dumps(output), events)
+    for original, changed in (("1", "true"), ("1.00000000000000001", "1.0")):
+        results = '{"value":' + original + '}'
+        numeric = {"text": "", "resultsJson": results}
+        journal = [
+            ({"kind": "submit", "callId": "turn-1-0"}, {"kind": "accepted", "output": numeric}),
+            ({"kind": "physicalEnded"}, {"kind": "finished", "outcome": "success", "output": numeric}),
+        ]
+        raw = '{"text":"","results":' + results + '}'
+        response = {"finishedBy": "submit", "text": None, "results": {"value": original}}
+        check_public_response(response, raw, journal)
+        try:
+            check_public_response(response | {"results": {"value": changed}}, raw, journal)
+        except ValueError:
+            continue
+        raise AssertionError("accepted a changed JSON type or numeric value")
     for mismatch in (None, public | {"text": output["text"]}, public | {"results": {}},
                      public | {"finishedBy": "turnEnded"}):
         try:
@@ -2047,7 +2080,7 @@ def check_shell_inputs(args):
     """Keep environment errors out of both success and failure counts."""
     from dataclasses import replace
     from unittest.mock import Mock, patch
-    from real_model_cases import Case
+    from real_model_cases import Case, VERIFICATION_PROBE
 
     required = ("values/base", "values/local rate")
     case = Case("input-control", "Check the sum.", {"values/base": "2\n", "values/local rate": "3\n"},
@@ -2071,6 +2104,20 @@ def check_shell_inputs(args):
             assert len(server.requests) == row["turns"] == (2 if command else 1)
             return row
 
+        server.requests, server.probe = [], "python3 verify.py"
+        command = [sys.executable, "-B", str(SCRIPT), "--argentic-host", str(args.argentic_hosts["argentic"]),
+                   "--model", "bench-fixture", "--case", VERIFICATION_PROBE.name, "--repeat", "1",
+                   "--metrics-only", "--port", str(server.server_port), "--timeout", "30"]
+        output = subprocess.check_output(command, env=ENV, text=True, timeout=90)
+        _, row = map(json.loads, output.splitlines())
+        proof = row["observations"]["verification"]
+        assert row["success"] and proof["evidence"] == "passed" and proof["receipt_state"] == "current"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "verification.jsonl"
+            path.write_text(output)
+            report = subprocess.check_output([sys.executable, "-B", SCRIPT.with_name("summarize-real-models.py"),
+                                              path], text=True, timeout=30)
+            assert "| passed 1 | passed 1 | current 1 | 0 |" in report
         row = play(case, solve)
         assert row["verdict"] == "passed" and row["success"]
         row = play(case)
@@ -2330,7 +2377,7 @@ def main():
     stamps = {path: input_stamp(path.lstat())
               for path in (SCRIPT, CASE_SOURCE, USAGE_SOURCE, OBSERVATION_SOURCE,
                            SCRIPT.with_name("real_model_chat_bridge.py"))}
-    from real_model_cases import CASES, harness_probes
+    from real_model_cases import CASES, VERIFICATION_PROBE, harness_probes
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", help="exact model ID reported by the local server")
@@ -2360,7 +2407,7 @@ def main():
     parser.add_argument("--seed", type=int, help="base Chat Completions seed before adding the repetition number")
     parser.add_argument("--runner", action="append", choices=("argentic", "argentic-fixed", "codex"))
     probes = list(harness_probes())
-    parser.add_argument("--case", action="append", choices=[case.name for case in (*CASES, *probes)],
+    parser.add_argument("--case", action="append", choices=[case.name for case in (*CASES, *probes, VERIFICATION_PROBE)],
                         help="select a task from the active suite (repeatable)")
     parser.add_argument("--harness-probes", action="store_true",
                         help="run Argentic submission, grep pagination and patch probes instead of the usual tasks")
@@ -2402,6 +2449,8 @@ def main():
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     suite = probes if args.harness_probes else CASES
+    if args.case and VERIFICATION_PROBE.name in args.case and not args.harness_probes:
+        suite = (*CASES, VERIFICATION_PROBE)
     if args.case and set(args.case) - {case.name for case in suite}:
         parser.error("--case must be one of: " + ", ".join(case.name for case in suite))
     cases = [case for case in suite if args.case is None or case.name in args.case]
