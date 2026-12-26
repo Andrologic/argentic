@@ -182,6 +182,11 @@ afficher le message ni le renvoyer.
 client delivery atelier-1 --operation-id consigne-1
 ```
 
+Pour retrouver un envoi d’un autre client, `delivery` accepte toute clé
+de 1 à 128 octets UTF-8. Utilisez des guillemets pour conserver les espaces,
+par exemple `--operation-id "  "` pour deux espaces. Les envois et les
+commandes de contrôle exigent au moins un caractère non blanc.
+
 Le reçu donne la révision à laquelle l’hôte a accepté la commande
 (`acceptedRevision`). La révision consultée (`revision`) peut être plus
 récente. Copiez l’identifiant de la ligne `Activation` pour examiner sa

@@ -842,7 +842,7 @@ def main():
     if (args.entry_file is not None or args.no_entry) and args.action != "start":
         parser.error("--entry-file et --no-entry s’utilisent avec start")
     if args.action in (*controls, "deliver", "delivery"):
-        if not args.operation_id or not args.operation_id.strip():
+        if not args.operation_id or (args.action != "delivery" and args.operation_id.isspace()):
             parser.error("Indiquez --operation-id pour cette commande.")
     elif args.operation_id is not None:
         parser.error("--operation-id s’utilise avec deliver, delivery, pause, resume ou stop")

@@ -211,7 +211,9 @@ class OperatorCommands(unittest.TestCase):
             [*deliver, "--instance", "new"], [*deliver, "--instance", ""],
             [*deliver, "--instance", "démo"], [*deliver, "--instance", "a" * 65],
             [*deliver, "--operation-id", "é" * 65],
-            ["delivery"], ["delivery", "--operation-id", "  "], ["delivery", "--operation-id", "é" * 65],
+            [*deliver, "--operation-id", " \t"], ["pause", "--operation-id", "\u00a0"],
+            ["resume", "--operation-id", " "], ["stop", "--operation-id", "\t"],
+            ["delivery"], ["delivery", "--operation-id", ""], ["delivery", "--operation-id", "é" * 65],
             ["delivery", "--operation-id", "x", "--message-file", "message.json"],
             ["delivery", "--operation-id", "x", "--activation-id", "work"],
             ["delivery", "--operation-id", "x", "--mode", "queue"],
@@ -265,6 +267,15 @@ class OperatorReadouts(unittest.TestCase):
         for invalid in [dict(report, scope=SCOPE), dict(report, deliveryId="other")]:
             with self.assertRaisesRegex(RuntimeError, "cette clé"):
                 self.invoke("delivery", [invalid], "--operation-id", key)
+
+    def test_delivery_lookup_preserves_a_whitespace_only_key_from_another_client(self):
+        key = " \t\u00a0\n"
+        report = {"scope": QUERY, "deliveryId": key, "revision": "25", "verdict": None,
+                  "stopping": False, "terminationUncertain": False, "delivery": None}
+        out, calls = self.invoke("delivery", [report], "--operation-id", key)
+        self.assertEqual([item.args[0] for item in calls], ["lookupDelivery"])
+        self.assertEqual(calls[0].kwargs["deliveryId"], key)
+        self.assertIn(json.dumps(key, ensure_ascii=False), out)
 
     def test_delivery_lookup_distinguishes_pause_and_stop_attestation_from_receipt(self):
         report = {"scope": QUERY, "deliveryId": "id", "revision": "25", "verdict": None,
