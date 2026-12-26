@@ -126,8 +126,17 @@ async fn example_operator_detaches_without_deciding_and_reads_the_final_choice_a
     assert_eq!(runs.as_array().unwrap().len(), 1);
     let scope = json!({"systemStartId":runs[0]["receipt"]["identity"]["systemStartId"],"source":runs[0]["source"]});
     let pending = observer.approval(&scope, None).await;
-    let response = operator("review", "yes\nApprouvé\n", true).await;
-    assert!(response.contains("→ \"yes\""), "{response}");
+    let (review, watch, second_watch) = tokio::join!(
+        operator("review", "yes\nApprouvé\n", true),
+        operator("watch", "", true),
+        operator("watch", "", true),
+    );
+    for response in [review, watch, second_watch] {
+        assert!(response.contains("→ \"yes\""), "{response}");
+        assert!(response.contains("Verdict du workflow"), "{response}");
+        assert!(response.contains("Rejeu"), "{response}");
+        assert!(response.contains("costNanoUsd"), "{response}");
+    }
     observer
         .result(json!({"op":"shutdown","approved":[]}))
         .await;

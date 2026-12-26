@@ -6,7 +6,12 @@ from contextlib import contextmanager
 import json
 import subprocess
 import sys
+import time
 import unicodedata
+
+
+class ReplayBusy(RuntimeError):
+    """Un autre client utilise le créneau de vérification de l’hôte."""
 
 
 def display(value, indent=None):
@@ -34,6 +39,8 @@ def connection(args):
             proxy.stdin.flush()
             reply = read()
             if "result" not in reply:
+                if op == "verify" and reply.get("error", {}).get("code") == "REPLAY_BUSY":
+                    raise ReplayBusy(display(reply))
                 raise RuntimeError(display(reply))
             return reply["result"]
 
@@ -91,15 +98,27 @@ def decision(request):
 
 
 def finish(call, query, page):
-    # La dernière transition peut précéder l’acquittement de la décision.
-    report = call("verify", query=query)
-    for _ in range(3):
-        if report["status"] != "unsettled":
+    # Plusieurs observateurs peuvent atteindre le verdict au même instant.
+    # Réessayer uniquement la lecture, jamais le dépôt d’une décision.
+    delays = iter((0.05, 0.1, 0.2, 0.4, 0.8))
+    pending = 3
+    while True:
+        try:
+            status = call("verify", query=query)["status"]
+        except ReplayBusy:
+            delay = next(delays, None)
+            if delay is None:
+                status = "indisponible (autre rejeu en cours)"
+                break
+            time.sleep(delay)
+            continue
+        # La dernière transition peut précéder l’acquittement de la décision.
+        if status != "unsettled" or not pending:
             break
-        call("subscribe", query=query, after=page["cursor"], waitMs=500)
-        page = call("changes", query=query)
-        report = call("verify", query=query)
-    print("Verdict du workflow", display(report["verdict"]))
+        pending -= 1
+        page = call("subscribe", query=query, after=page["cursor"], waitMs=500)
+    page = call("changes", query=query)
+    print("Verdict du workflow", display(page["snapshot"]["projection"]["verdict"]))
     for request in page["snapshot"]["humans"]["requests"]:
         flow = json.loads(request["flowJson"] or "{}")
         if flow.get("content", {}).get("kind") == "flowChoice":
@@ -107,7 +126,7 @@ def finish(call, query, page):
             answer = (resolution.get("answer") or {}).get("answer") or {}
             choice = answer.get("choice") if resolution.get("accepted") else None
             print(display(flow["content"]["title"]), "→", display(choice))
-    print("Rejeu", display(report["status"]))
+    print("Rejeu", display(status))
     totals = call("usage", query=query)["totals"]
     metrics = totals.pop("metrics")
     print("Activité", display(totals))

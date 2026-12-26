@@ -126,6 +126,13 @@ par `subscribe` et renouvelle sa vue après une notification pertinente.
 Il libère la connexion pendant votre réflexion. Deux opérateurs qui répondent
 au même dossier restent soumis à sa révision et à l’arbitrage de l’hôte.
 
+L’hôte vérifie une seule exécution à la fois. Si plusieurs clients demandent
+un rejeu au même instant, chacun peut réessayer la lecture cinq fois, avec
+des pauses croissantes. Si le créneau reste occupé, le client signale que
+le rejeu est indisponible et affiche le verdict enregistré, les décisions
+et la consommation. Relancez `watch` pour vérifier le dossier plus tard.
+Ces tentatives ne renvoient jamais la réponse humaine.
+
 Le client couvre les petites exécutions dont les étapes et les demandes
 tiennent sur une page. Il prend uniquement en charge les choix d’approbation
 déclarés dans le workflow. Pour une question d’agent, une autorisation d’outil,
