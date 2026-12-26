@@ -93,3 +93,10 @@ extensions facultatives `resumeCall` et `resumeSession`. Le deuxième groupe
 vérifie les refus avant démarrage. Le troisième tue et rouvre le processus
 réel avec une base privée temporaire. Ses tests de conversation utilisent
 un serveur de modèle simulé sur l’interface de bouclage locale.
+
+Le test de conversation partagée reprend le graphe
+[`wait-composition`](../crates/argentic-core/tests/fixtures/conformance-070/cases/wait-composition.json)
+avec le harnais Argentic. Il porte le délai de 5 à 1 800 millisecondes pour
+permettre la coupure du processus. À la réouverture, il vérifie que la
+conversation antérieure, la consigne de publication, le brouillon et le
+commentaire de l’approbateur sont transmis une seule fois.

@@ -354,3 +354,68 @@ async fn missing_wait_admission_receipt_blocks_owner_transfer() {
     after.result(json!({"op":"quit","approved":[]})).await;
     assert!(after.child.wait().await.unwrap().success());
 }
+
+#[tokio::test]
+async fn shared_conversation_crosses_an_approval_and_a_wait_in_a_composition() {
+    // The published resumeSession shape with a real Argentic conversation.
+    // The process has a longer deadline so it can be killed while asleep.
+    let mut server = mock_chat::Server::start().await;
+    let temp = agent_fixture(&server, 2);
+    let root = temp.path();
+    let mut doc: Value = serde_json::from_str(include_str!(
+        "../../../argentic-core/tests/fixtures/conformance-070/cases/wait-composition.json"
+    ))
+    .unwrap();
+    doc["agents"]["a"]["harness"] = json!("argentic");
+    doc["agents"]["a"]["model"] = mock_chat::document()["agents"]["worker"]["model"].clone();
+    doc["compositions"]["c"]["steps"]["delay"]["durationMs"] = json!(1800);
+    std::fs::write(root.join("source.json"), doc.to_string()).unwrap();
+    let text = |request: mock_chat::Request, body: &str| {
+        let chunk =
+            json!({"choices":[{"index":0,"delta":{"content":body},"finish_reason":"stop"}]});
+        request.send(
+            axum::http::StatusCode::OK,
+            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        );
+    };
+    let mut before = Process::open(root, POLICY, true).await;
+    let (identity, scope) = start(&mut before).await;
+    text(server.next().await, "Draft.");
+    let check = before.approval(&scope, None).await;
+    let mut response = answer(&scope, &check, "review");
+    response["input"]["answer"] = json!({"kind":"approval","choice":"ok","comment":"Checked."});
+    before.result(response).await;
+    let (_, deadline) = waiting(&mut before, &scope).await;
+    before.child.kill().await.unwrap();
+    sleep(Duration::from_millis(
+        deadline.saturating_sub(now_ms()) + 10,
+    ))
+    .await;
+    let mut after = Process::open(root, POLICY, true).await;
+    let end = server.next_for("message leaving the composition").await;
+    let messages = end.body["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m["role"] == "user" && m["content"].to_string().contains("Review this"))
+            .count(),
+        1
+    );
+    // Match mission and reference blocks separately from the assistant's
+    // earlier reply, regardless of how the provider splits the user content.
+    let delivered = messages
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| m["content"].to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for marker in ["Publish the draft.", "Draft.", "Checked."] {
+        assert_eq!(delivered.matches(marker).count(), 1, "{delivered}");
+    }
+    text(end, "Done.");
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+    replay(root, &identity, 1).await;
+}
