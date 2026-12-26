@@ -1686,9 +1686,11 @@ check the outcome. An application-owned `Engine` pool needs the
 history before accepting keyed submissions.
 
 `inspect` and `humans` accept the returned `nextPage` as `continuation`. Revisions
-and scopes must still match. Pass the entire continuation unchanged. If a
-human cursor predates this host upgrade or returns `CONFLICT`, restart at the
-first page. `deliver` accepts the existing `DeliveryRequest030`
+and scopes must still match. Pass the entire continuation unchanged.
+`inspect` returns up to 100 items per page. Valid continuation offsets are
+positive multiples of 100 below the total item count. Restart at the
+first page on `CONFLICT` or if a human cursor predates this host upgrade.
+`deliver` accepts the existing `DeliveryRequest030`
 contract from `api`.
 `shutdown` has the same `approved` list as `quit` but keeps inspection available.
 

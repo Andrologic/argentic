@@ -118,17 +118,18 @@ fn page(
                     "Projection changed since the previous page",
                 ));
             }
-            cursor.offset as usize
+            let offset = cursor.offset as usize;
+            if offset == 0 || !offset.is_multiple_of(PAGE_SIZE) || offset >= total {
+                return Err(failure(
+                    "CONFLICT",
+                    "continuation",
+                    "Projection offset is invalid",
+                ));
+            }
+            offset
         }
         None => 0,
     };
-    if offset > total {
-        return Err(failure(
-            "CONFLICT",
-            "continuation",
-            "Projection offset is invalid",
-        ));
-    }
     let view = project(offset)?;
     if scope.system_start_id != view.system_start_id || scope.snapshot_id != view.snapshot_id {
         return Err(failure(
@@ -455,6 +456,21 @@ mod tests {
             true
         );
         let next = first.next_page.unwrap();
+        let mut exact_pages = view.clone();
+        exact_pages.instances = (0..200).map(instance).collect();
+        for offset in [0, 1, 99, 101, 200, u32::MAX] {
+            let mut cursor = next.clone();
+            cursor.offset = offset;
+            let error = test_page(
+                scope.clone(),
+                Some(cursor),
+                exact_pages.clone(),
+                version.clone(),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "CONFLICT", "offset {offset}");
+            assert_eq!(error.pointer, "continuation");
+        }
         assert_eq!(
             test_page(
                 scope.clone(),
