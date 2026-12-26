@@ -138,6 +138,22 @@ fn receipt_id(index: i64, attempt: i64) -> String {
 }
 
 async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i64) {
+    sqlx::query("INSERT INTO engine_flow030_events VALUES(?,?,'approvals','{}','{}',NULL)")
+        .bind(system)
+        .bind(invocation)
+        .execute(pool)
+        .await
+        .unwrap();
+    seed_humans_for_event(pool, system, invocation, "approvals", count).await;
+}
+
+async fn seed_humans_for_event(
+    pool: &SqlitePool,
+    system: &str,
+    invocation: &str,
+    event: &str,
+    count: i64,
+) {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("INSERT INTO engine_flow030_clock(system_id,invocation_id,owner_epoch,generation,observed_ms) VALUES(?,?,'owner','generation','1')")
         .bind(system).bind(invocation).execute(&mut *tx).await.unwrap();
@@ -146,12 +162,6 @@ async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i
     let identity = json!({"systemStartId":system,"flowInvocationId":invocation,
         "snapshotId":"snapshot","epoch":"epoch"});
     let message = json!({"text":"a".repeat(2048)});
-    sqlx::query("INSERT INTO engine_flow030_events VALUES(?,?,'approvals','{}','{}',NULL)")
-        .bind(system)
-        .bind(invocation)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
     for index in 0..count {
         let visit = format!("activation-{index:04}");
         let effect = format!("start-{index:04}");
@@ -160,9 +170,15 @@ async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i
             "kind":{"kind":"start","step":["wait"],"work":work,"inputJson":"null","messageJson":message.to_string()}});
         let payload = json!({"title":"Continue?","description":null,"message":message,
             "step":["wait"],"work":work,"choices":["no","yes"]});
-        sqlx::query("INSERT INTO engine_flow030_outbox VALUES(?,?,?,'approvals',?,'owner','uncertain',NULL)")
-            .bind(system).bind(invocation).bind(&effect).bind(start.to_string())
-            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO engine_flow030_outbox VALUES(?,?,?,?,?,'owner','uncertain',NULL)")
+            .bind(system)
+            .bind(invocation)
+            .bind(&effect)
+            .bind(event)
+            .bind(start.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO engine_flow030_handoffs VALUES(?,?,?,'owner','generation','{}')")
             .bind(system)
             .bind(invocation)
@@ -692,6 +708,55 @@ async fn human_pages_match_unpaged_approval_and_question_facts() {
     host.close().await.unwrap();
 }
 
+async fn change_read_timings(host: &Host, query: &RuntimeProjectionQuery030) {
+    let head = host.changes(query, None).await.unwrap().cursor;
+    let initial = median_ms(|| async {
+        let page = host.changes(query, None).await.unwrap();
+        let snapshot = page.snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.projection.items.len(), 100);
+        assert_eq!(snapshot.humans.requests.len(), 64);
+        assert_eq!(page.cursor, head);
+        page
+    })
+    .await;
+
+    // Take a real retained cursor one change beyond a full page from the
+    // head. The catch-up must cross a page boundary before going idle.
+    let sequence = head.sequence.parse::<i64>().unwrap() - 129;
+    let stamp =
+        sqlx::query_scalar("SELECT stamp FROM engine_run_changes WHERE system_id=? AND sequence=?")
+            .bind(&query.system_start_id)
+            .bind(sequence)
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+    let after = ChangeCursor {
+        scope: head.scope.clone(),
+        sequence: sequence.to_string(),
+        stamp,
+    };
+    let full = median_ms(|| async {
+        let page = host.changes(query, Some(&after)).await.unwrap();
+        assert!(page.snapshot.is_none() && page.has_more);
+        assert_eq!(page.changes.len(), 128);
+        page
+    })
+    .await;
+    let cursor = host.changes(query, Some(&after)).await.unwrap().cursor;
+    let last = host.changes(query, Some(&cursor)).await.unwrap();
+    assert!(last.snapshot.is_none() && !last.has_more);
+    assert_eq!(last.changes.len(), 1);
+    assert_eq!(last.cursor, head);
+    let idle = median_ms(|| async {
+        let page = host.changes(query, Some(&head)).await.unwrap();
+        assert!(page.snapshot.is_none() && !page.has_more && page.changes.is_empty());
+        assert_eq!(page.cursor, head);
+        page
+    })
+    .await;
+    println!("changes_initial={initial:.2} changes_page_128={full:.2} changes_idle={idle:.2}");
+}
+
 #[tokio::test]
 #[ignore = "report-only timing on a synthetic file-backed history"]
 async fn host_observation_report() {
@@ -772,10 +837,13 @@ async fn host_observation_report() {
             .unwrap();
     }
     tx.commit().await.unwrap();
-    seed_humans(
+    // Both representations must contain the same 4,000 accepted events when
+    // the inline journal is converted to separate records below.
+    seed_humans_for_event(
         &host.pool,
         &identity.system_start_id,
         &identity.flow_invocation_id,
+        "event-0001",
         1_024,
     )
     .await;
@@ -813,6 +881,7 @@ async fn host_observation_report() {
         page
     })
     .await;
+    change_read_timings(&host, &query).await;
     let path = f.data.join("engine.sqlite");
     let legacy_reopen = reopen_flow_ms(&path, &long.identity, "event-4000").await;
     let mut tx = host.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
