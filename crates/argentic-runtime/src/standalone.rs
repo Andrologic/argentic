@@ -1330,6 +1330,26 @@ impl Host {
                 edition: edition.map(str::to_owned),
             });
         }
+        // A URI or resource can still need native qualification (valid=false)
+        // while its authored shape and references are correct. A malformed
+        // supplied entry must not commit a Start or open a human request.
+        if edition == Some(argentic_core::AGSDL_070)
+            && entry.is_some()
+            && !report
+                .entry_validation
+                .as_ref()
+                .is_some_and(|check| check.shape_valid == Some(true))
+        {
+            return Err(PreflightError {
+                failure: Box::new(failure(
+                    "INPUT_INVALID",
+                    "/entry/messageJson",
+                    "Expected an entry message with valid content sources and references.",
+                )),
+                report: Some(Box::new(report)),
+                edition: edition.map(str::to_owned),
+            });
+        }
         if durable_waits {
             let plan = report.plan.as_ref().ok_or_else(|| {
                 failure(

@@ -211,7 +211,7 @@ impl CompileBroker {
                     .map_err(|error| {
                         if error.code == GRAPH_LIMIT_CODE {
                             native_limit(error)
-                        } else if error.code == "INPUT_INVALID" {
+                        } else if matches!(error.code.as_str(), "INPUT_INVALID" | "INPUT_LIMIT") {
                             failure(&error.code, &error.pointer, &error.message)
                         } else {
                             failure(

@@ -321,25 +321,91 @@ struct Resolver<'a, 'b, 'c> {
     content: &'b mut CapturedContent<'c>,
     prompt: PromptProvenance,
 }
+
+fn content_source<'a>(document: &'a Object, raw: &'a Value, pointer: &str) -> Result<&'a Value> {
+    let source = exact::record(Some(raw), "")?;
+    let Some(reference) = source.get("ref") else {
+        return Ok(raw);
+    };
+    if source.len() != 1 {
+        return fail(
+            "REFERENCE",
+            pointer,
+            "A content reference contains only ref.",
+        );
+    }
+    let name = exact::text(Some(reference), "")?;
+    document
+        .get("content")
+        .and_then(Value::as_object)
+        .and_then(|catalog| catalog.get(name))
+        .ok_or_else(|| Failure::new("REFERENCE", pointer, "Unknown authored content reference."))
+}
+
+/// Entry is delivered directly by Enter, without a route preparation. Resolve
+/// only the source slots shared with a default entry route. In particular,
+/// leave JSON inside a value untouched and do not read a URI during replay.
+pub(crate) fn resolve_entry_references<'a>(
+    document: &Object,
+    raw: &'a str,
+    budget: &crate::SourceBudget,
+) -> std::result::Result<std::borrow::Cow<'a, str>, crate::native::Error> {
+    use crate::{compile::limit_error, native::Error, MAX_ROUTE_RESULT_BYTES};
+    use std::borrow::Cow;
+    const ENTRY: &str = "/entry/messageJson";
+    let too_large = || {
+        Error::new(
+            "INPUT_LIMIT",
+            ENTRY,
+            "Expanded entry message exceeds the native message limit.",
+        )
+    };
+    budget
+        .json_input(raw.as_bytes(), ENTRY)
+        .map_err(limit_error)?;
+    let mut message = exact::decode(raw)?;
+    let Value::Object(entry) = &mut message else {
+        return Err(Error::new(
+            "INPUT_INVALID",
+            ENTRY,
+            "Expected an entry message.",
+        ));
+    };
+    let mut remaining = MAX_ROUTE_RESULT_BYTES;
+    let mut expand = |source: &mut Value| -> std::result::Result<(), Error> {
+        if !source.as_object().is_some_and(|o| o.contains_key("ref")) {
+            return Ok(());
+        }
+        let value = content_source(document, source, ENTRY)?;
+        // Charge repeated references before copying the referenced tree.
+        let encoded = exact::encode(value);
+        remaining = remaining.checked_sub(encoded.len()).ok_or_else(too_large)?;
+        budget
+            .json_input(encoded.as_bytes(), ENTRY)
+            .map_err(limit_error)?;
+        *source = clone(value);
+        Ok(())
+    };
+    if let Some(Value::Array(prompt)) = entry.get_mut("prompt") {
+        prompt.iter_mut().try_for_each(&mut expand)?;
+    }
+    if let Some(Value::Object(resources)) = entry.get_mut("resources") {
+        resources.values_mut().try_for_each(expand)?;
+    }
+    if remaining == MAX_ROUTE_RESULT_BYTES {
+        return Ok(Cow::Borrowed(raw));
+    }
+    let expanded = crate::resource::encode_string(budget, MAX_ROUTE_RESULT_BYTES, ENTRY, |out| {
+        exact::values::stringify_to(out, &message)
+    })
+    .map_err(limit_error)?
+    .ok_or_else(too_large)?;
+    Ok(Cow::Owned(expanded))
+}
+
 impl Resolver<'_, '_, '_> {
     fn resolve_source(&mut self, raw: &Value, usage: &str, pointer: &str) -> Result<Value> {
-        let mut resolved = exact::record(Some(raw), "")?;
-        let empty = object([]);
-        if resolved.contains_key("ref") {
-            if resolved.len() != 1 {
-                return fail(
-                    "REFERENCE",
-                    pointer,
-                    "A content reference contains only ref.",
-                );
-            }
-            let name = exact::text(resolved.get("ref"), "")?;
-            let catalog = exact::record(nullish(self.document.get("content"), &empty), "")?;
-            let Some(value) = catalog.get(name) else {
-                return fail("REFERENCE", pointer, "Unknown authored content reference.");
-            };
-            resolved = exact::record(Some(value), "")?;
-        }
+        let resolved = exact::record(Some(content_source(self.document, raw, pointer)?), "")?;
         if resolved
             .iter()
             .any(|(key, _)| !["value", "uri", "mediaType"].contains(&key))

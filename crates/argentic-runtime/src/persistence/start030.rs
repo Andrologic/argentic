@@ -213,11 +213,14 @@ fn validate_entry_depth(request: &EngineStartRequest, plan: &FlowPlan030) -> Res
         let approval = plan
             .message_recipient(address)
             .is_some_and(|step| step.r#type == "approval");
-        if approval && argentic_core::message_depth_excess(&entry.message_json, true).is_some() {
+        let message = plan
+            .entry_message(&entry.message_json)
+            .map_err(|error| failure(&error.code, &error.pointer, &error.message))?;
+        if argentic_core::message_depth_excess(&message, approval).is_some() {
             return Err(failure(
                 "INPUT_LIMIT",
                 "/entry/messageJson",
-                "Entry message is too deep for the approval request payload",
+                "Entry message is too deep for the recipient",
             ));
         }
     }

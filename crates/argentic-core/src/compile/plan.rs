@@ -469,20 +469,22 @@ pub(crate) fn finish(
                             })
                     })
             });
+        let contract = exact::text(document.get("contract"), "/contract")?;
         let versions = o([
             ("snapshot", s("2")),
-            (
-                "contract",
-                s(exact::text(document.get("contract"), "/contract")?),
-            ),
+            ("contract", s(contract)),
             ("compiler", s(COMPILER)),
             (
                 "runtime",
-                s(if graph.has_shared_stop() {
-                    crate::argentic_core::flow::SHARED_STOP_RUNTIME
-                } else {
-                    RUNTIME
-                }),
+                s(
+                    if contract == crate::AGSDL_070 && document.contains_key("content") {
+                        crate::flow::ENTRY_CONTENT_RUNTIME
+                    } else if graph.has_shared_stop() {
+                        crate::argentic_core::flow::SHARED_STOP_RUNTIME
+                    } else {
+                        RUNTIME
+                    },
+                ),
             ),
             ("registry", registry.get("version").clone()),
             ("profile", s(PROFILE)),

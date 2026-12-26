@@ -1254,6 +1254,9 @@ async fn cli_skills_are_selected_and_activated_through_the_registered_host_reade
 #[path = "host_restart/waits.rs"]
 mod waits;
 
+#[path = "host_restart/entry_content.rs"]
+mod entry_content;
+
 #[path = "host_restart/limits.rs"]
 mod limits;
 

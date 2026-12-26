@@ -65,6 +65,21 @@ donne `"Lyon"`. Cette règle vaut pour `from`, `each` et les arguments MCP
 reste accessible sous ce nom. Le message affiché et retransmis par défaut
 conserve la source et son type de média.
 
+La même règle s’applique dès la première approbation. Si le document
+déclare `"content":{"catalog":{"value":{"city":"Toulon"}}}`, une entrée
+`{"resources":{"guide":{"ref":"catalog"}}}` présente la fiche de Toulon à
+la personne. Le sélecteur ci-dessus donne alors `"Toulon"`. Le contenu
+d’un champ `value` reste littéral, même s’il contient une clé `ref`. Une
+source URI reste une référence jusqu’à sa lecture autorisée par l’hôte.
+
+Pour une entrée 0.7.0 fournie, l’hôte autonome refuse une source mal
+formée ou une référence absente dès `preflight` et `start`, avec
+`INPUT_INVALID` à `/entry/messageJson`. Le rapport peut indiquer
+`shapeValid: true` et `valid: false` quand `unassessed` énumère des
+vérifications qui relèvent encore de l’hôte. Le rejeu utilise le catalogue
+du plan capturé. Pour redemander le reçu d’un lancement, conserver le texte
+original de `messageJson`, y compris les références et les espaces.
+
 Dans une distribution parallèle, le chemin en attente conserve sa place
 sous la limite `concurrency`. Une jonction avec `remaining: "stop"` retire
 le réveil de la branche annulée. Avec `finish` ou `wait`, la branche peut

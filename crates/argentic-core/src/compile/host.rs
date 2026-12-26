@@ -5,7 +5,7 @@ use crate::argentic_core::{
     exact::{self, Object, Value as E},
     messages::{self, CapturedContent},
     native::{a, o, s, Error, Text, Value},
-    route::{ItemContext, Provenance, RouteSource, RouteTarget, SourceKind},
+    route::{ItemContext, PromptProvenance, Provenance, RouteSource, RouteTarget, SourceKind},
     schema::{self, SchemaChecker},
 };
 use crate::{SourceBudget, GRAPH_LIMIT_CODE};
@@ -299,6 +299,17 @@ pub(crate) fn compile(
         invalid()
     };
     if let (Some(document), Some(graph)) = (document, graph) {
+        if check.get("shapeValid").truthy()
+            && graph
+                .get("versions")
+                .get("runtime")
+                .eq_str(crate::flow::ENTRY_CONTENT_RUNTIME)
+        {
+            if let Some(raw) = entry.text().and_then(Text::utf8) {
+                // Bound expansion before preparing the message or admitting any work.
+                messages::resolve_entry_references(document, &raw, budget)?;
+            }
+        }
         if let Some(step) = graph.get("steps").array().unwrap().iter().find(|step| {
             crate::argentic_core::native::equal(step.get("address"), graph.get("entry"))
         }) {
@@ -352,16 +363,31 @@ pub(crate) fn compile(
                         prompt: None,
                     },
                 };
-                if messages::resolve_route_message_in_document(
+                let defer_prompt_uris =
+                    document.get("contract").and_then(E::as_str) == Some(crate::AGSDL_070);
+                match messages::resolve_route_message_in_document(
                     document,
                     &target,
                     &source,
                     &ItemContext::Absent,
-                    &mut CapturedContent::default(),
-                )
-                .is_err()
-                {
-                    check = invalid();
+                    &mut CapturedContent {
+                        defer_prompt_uris,
+                        ..Default::default()
+                    },
+                ) {
+                    // A step's default prompt may supply a URI even when the
+                    // supplied message itself contains no native content.
+                    Ok(resolved)
+                        if defer_prompt_uris
+                            && matches!(
+                                resolved.prompt_provenance,
+                                PromptProvenance::Author { .. }
+                            ) =>
+                    {
+                        check = host_message(&s(resolved.message_json), document, budget)?;
+                    }
+                    Ok(_) => {}
+                    Err(_) => check = invalid(),
                 }
             }
         }

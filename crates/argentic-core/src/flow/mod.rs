@@ -14,6 +14,38 @@ pub use types::*;
 
 // The captured plan selects the reducer rule during execution and replay.
 pub(crate) const SHARED_STOP_RUNTIME: &str = "macro-agsdl-runtime/030.1";
+pub(crate) const ENTRY_CONTENT_RUNTIME: &str = "macro-agsdl-runtime/030.2";
+
+impl FlowPlan030 {
+    fn supports_shared_stop(&self) -> bool {
+        matches!(
+            self.versions.runtime.as_str(),
+            SHARED_STOP_RUNTIME | ENTRY_CONTENT_RUNTIME
+        )
+    }
+
+    /// Resolve catalogue references in an entry using only the captured plan.
+    /// Enter and Start retain the original bytes. Plans created before this
+    /// rule keep their original, unexpanded activations when replayed.
+    pub fn entry_message<'a>(
+        &self,
+        raw: &'a str,
+    ) -> std::result::Result<Cow<'a, str>, crate::calculation::Failure> {
+        if self.versions.runtime != ENTRY_CONTENT_RUNTIME
+            || self.versions.contract != crate::AGSDL_070
+        {
+            return Ok(Cow::Borrowed(raw));
+        }
+        let budget = crate::SourceBudget::default();
+        budget.json_input(self.document_json.as_bytes(), "/source")?;
+        let doc = crate::exact::decode(&self.document_json).map_err(crate::native::Error::from)?;
+        let document =
+            crate::exact::record(Some(&doc), "/source").map_err(crate::native::Error::from)?;
+        Ok(crate::messages::resolve_entry_references(
+            document, raw, &budget,
+        )?)
+    }
+}
 
 type Result<T> = std::result::Result<T, FlowInputError030>;
 fn invalid(message: &str) -> FlowInputError030 {
@@ -571,12 +603,16 @@ impl Engine<'_> {
                     .entry
                     .clone()
                     .ok_or_else(|| invalid("No flow entry"))?;
+                let message = self
+                    .plan
+                    .entry_message(message_json)
+                    .map_err(|_| invalid("Invalid entry content"))?;
                 self.state.entered = true;
                 let a = self.allocate(
                     Some(entry),
                     vec![],
                     "null".into(),
-                    Some(message_json.clone()),
+                    Some(message.into_owned()),
                     None,
                     None,
                 );
@@ -2382,7 +2418,7 @@ impl Engine<'_> {
         Ok(())
     }
     fn cancel_shared_paths(&mut self, group: &Group030) -> Result<()> {
-        let legacy = self.plan.versions.runtime != SHARED_STOP_RUNTIME;
+        let legacy = !self.plan.supports_shared_stop();
         let mut affected = BTreeSet::new();
         for pi in 0..self.state.paths.len() {
             let path = &self.state.paths[pi];
@@ -2451,7 +2487,7 @@ impl Engine<'_> {
         Ok(())
     }
     fn waits_for_shared_stop(&self, group: &Group030) -> bool {
-        self.plan.versions.runtime == SHARED_STOP_RUNTIME
+        self.plan.supports_shared_stop()
             && group
                 .branches
                 .iter()
@@ -2639,7 +2675,7 @@ impl Engine<'_> {
         }
         loop {
             let mut changed = false;
-            if self.plan.versions.runtime == SHARED_STOP_RUNTIME
+            if self.plan.supports_shared_stop()
                 || (self.state.stopping
                     && crate::argentic_core::uses_040_flow(&self.plan.versions.contract))
             {
@@ -2874,6 +2910,65 @@ mod tests {
             snapshot_id: "snapshot".into(),
             epoch: "capture".into(),
         }
+    }
+
+    #[test]
+    fn replay_uses_the_captured_entry_content_rule_and_preserves_the_original_event() {
+        let mut plan = plan();
+        plan.versions.contract = crate::AGSDL_070.into();
+        plan.entry = Some(vec!["review".into()]);
+        plan.steps.push(
+            serde_json::from_value(json!({
+                "address":["review"], "scope":[], "type":"approval", "declarationJson":"{}"
+            }))
+            .unwrap(),
+        );
+        plan.document_json =
+            r#"{"content":{"catalog":{"value":{"n":90071992547409931234.0012300e+99}}}}"#.into();
+        let raw = r#"{ "resources": { "guide": {"ref":"catalog"} } }"#;
+        let resolved =
+            r#"{"resources":{"guide":{"value":{"n":90071992547409931234.0012300e+99}}}}"#;
+        let enter = FlowEvent030 {
+            identity: identity(),
+            event_id: "start:enter".into(),
+            expected_revision: "0".into(),
+            kind: FlowEventKind030::Enter {
+                message_json: raw.into(),
+            },
+        };
+        for (runtime, expected) in [
+            (crate::compile::plan::RUNTIME, raw),
+            (SHARED_STOP_RUNTIME, raw),
+            (ENTRY_CONTENT_RUNTIME, resolved),
+        ] {
+            plan.versions.runtime = runtime.into();
+            let started = reduce(&plan, &FlowState030::new(identity()), &enter).unwrap();
+            assert_eq!(
+                started.state.activations[0].message_json.as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                started.state.events["start:enter"].event_json,
+                encoded(&enter)
+            );
+            let replayed = reduce(&plan, &started.state, &enter).unwrap();
+            assert_eq!(replayed.receipt, started.receipt);
+            assert!(replayed.effects.is_empty());
+        }
+    }
+
+    #[test]
+    fn repeated_entry_references_are_bounded_before_delivery() {
+        let mut plan = plan();
+        plan.versions.contract = crate::AGSDL_070.into();
+        plan.versions.runtime = ENTRY_CONTENT_RUNTIME.into();
+        plan.document_json = json!({"content":{"large":{"value":"x".repeat(100_000)}}}).to_string();
+        let entry = json!({"prompt":vec![json!({"ref":"large"});81]}).to_string();
+        let err = plan.entry_message(&entry).unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.pointer.as_str()),
+            ("INPUT_LIMIT", "/entry/messageJson")
+        );
     }
 
     #[test]
