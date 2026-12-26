@@ -433,7 +433,8 @@ impl CodexExecutor030 {
                             return Err(missing("final"));
                         }
                     } else {
-                        let body = json!({"kind":"visibleText","messageId":id,"textParts":[text]});
+                        let body = json!({"kind":"visibleText","messageId":id,"textParts":[text],
+                            "turnId":turn,"phase":"commentary"});
                         // Admission can already be held by a steer whose inbox
                         // has not been polled yet. Keep reading Codex until the
                         // turn ends; awaiting the controller here can deadlock
@@ -531,18 +532,36 @@ impl CodexExecutor030 {
                 .await?;
             }
             let decision = if let Some((id, raw)) = final_item {
-                let submission = match parse_envelope030(&raw) {
+                // The controller assembles *all* visible text for the flow output.
+                // Bind just this turn's answer to its submission for later readers.
+                // An explicit null distinguishes silence from older untagged work.
+                let (submission, final_message_id) = match parse_envelope030(&raw) {
                     Ok(envelope) => {
-                        if !envelope.text.is_empty() {
-                            between_turn_event030(events, json!({"kind":"visibleText","messageId":id,"textParts":[envelope.text]}), cancel, client, pending_steer, &thread, &turn, &mut steer).await?;
-                        }
-                        envelope.submission_json
+                        let message_id = if envelope.text.is_empty() {
+                            None
+                        } else {
+                            between_turn_event030(
+                                events,
+                                json!({"kind":"visibleText","messageId":id,"textParts":[envelope.text],
+                                    "turnId":turn,"phase":"final_answer"}),
+                                cancel,
+                                client,
+                                pending_steer,
+                                &thread,
+                                &turn,
+                                &mut steer,
+                            )
+                            .await?;
+                            Some(id)
+                        };
+                        (envelope.submission_json, message_id)
                     }
-                    Err(_) => format!("Invalid structured envelope: {raw}"),
+                    Err(_) => (format!("Invalid structured envelope: {raw}"), None),
                 };
                 between_turn_event030(
                     events,
-                    json!({"kind":"submit","callId":turn,"argumentsJson":submission}),
+                    json!({"kind":"submit","callId":turn,"argumentsJson":submission,
+                        "finalMessageId":final_message_id}),
                     cancel,
                     client,
                     pending_steer,
@@ -554,7 +573,7 @@ impl CodexExecutor030 {
             } else {
                 between_turn_event030(
                     events,
-                    json!({"kind":"turnEnded","turnId":turn}),
+                    json!({"kind":"turnEnded","turnId":turn,"finalMessageId":null}),
                     cancel,
                     client,
                     pending_steer,
