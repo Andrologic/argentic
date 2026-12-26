@@ -1902,9 +1902,11 @@ After delivery, the run ends when its remaining work finishes.
 New graphless plans record `macro-agsdl-runtime/030.3` so replay can
 distinguish the old Stop rule. Previous versions could leave a Stop
 pending forever before the first delivery. Startup fences those empty
-runs as interrupted and preserves the original journal. This also applies
-to older idle runs with no Stop, which the new host cannot safely adopt.
-Use a new Start key to open a new run.
+runs as interrupted and preserves the original journal. Retrying a recorded
+Stop key confirms that no work remains, including for aliases of the
+original Stop. The run stays interrupted and accepts no new Stop key.
+Startup also interrupts older idle runs with no Stop, which the new host
+cannot safely adopt. Use a new Start key to open a new run.
 
 An accepted steer remains pending until the adapter proves receipt by the
 target work. A confirmed message is reported as delivered. Definite
