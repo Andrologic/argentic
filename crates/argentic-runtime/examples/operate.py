@@ -341,11 +341,31 @@ def read_changes(call, query, after, *, follow):
         after = page["cursor"]
 
 
+def page_items(call, first, op, key, **scope):
+    """Parcourir une seule révision, sans accepter un curseur immobile."""
+    page = first
+    total = int(first["total"])
+    offset = 0
+    while True:
+        if (page["scope"] != first["scope"] or page["total"] != first["total"]
+                or page.get("revision") != first.get("revision")):
+            raise RuntimeError("Les pages ne décrivent pas le même état.")
+        offset += len(page[key])
+        yield from page[key]
+        cursor = page["nextPage"]
+        if cursor is None:
+            if offset != total:
+                raise RuntimeError("La liste reçue est incomplète.")
+            return
+        if not page[key] or cursor["offset"] != offset or offset >= total:
+            raise RuntimeError("Le curseur ne correspond pas à la page reçue.")
+        page = call(op, continuation=cursor, **scope)
+
+
 def complete_pages(call, first, op, key, **scope):
-    while first["nextPage"] is not None:
-        page = call(op, continuation=first["nextPage"], **scope)
-        first[key].extend(page[key])
-        first["nextPage"] = page["nextPage"]
+    if first["nextPage"] is not None:
+        first[key] = list(page_items(call, first, op, key, **scope))
+        first["nextPage"] = None
 
 
 def read_snapshot(call, query, page=None):
@@ -646,10 +666,77 @@ def control(call, query, args):
     print("Reçu de la commande", display(args.operation_id), display(receipt))
 
 
+def show_sessions(call, query):
+    # Conserver uniquement les identifiants et libellés, jamais les messages.
+    for attempt in range(3):
+        first = call("inspect", query=query)
+        if first["scope"] != query:
+            raise RuntimeError("L’inventaire ne correspond pas à cette exécution.")
+        agents = []
+        try:
+            for item in page_items(call, first, "inspect", "items", query=query):
+                if item["kind"] == "activation" and item["value"].get("agent"):
+                    work = item["value"]
+                    agents.append((work["id"], work["agent"], work["step"], work["phase"]))
+            break
+        except PageChanged:
+            if attempt == 2:
+                raise RuntimeError("Les activations changent encore. Relancez sessions.") from None
+    print("Révision", display(first["revision"]))
+    if not agents:
+        print("Aucune activation d’agent.")
+    for identifier, name, step, phase in agents:
+        if identifier.isprintable():
+            print("Activation", identifier)
+        else:
+            print("Activation (chaîne JSON)", json.dumps(identifier, ensure_ascii=True))
+        print("Agent", display(name), "étape", display(step), "phase", display(phase))
+
+
+def show_usage(call, query):
+    # Les ventilations couvrent toutes les admissions dès la première page.
+    report = call("usage", query=query)
+    if report["scope"] != query:
+        raise RuntimeError("Les compteurs ne correspondent pas à cette exécution.")
+
+    def summary(group):
+        counts = {key: group[key] for key in ("activations", "missing", "partial", "inconsistent")}
+        for metric in ("inputTokens", "outputTokens", "costNanoUsd"):
+            counts[metric] = group["metrics"][metric]
+        return display(counts)
+
+    print("Révision", display(report["revision"]))
+    print("Total", summary(report["totals"]))
+    for label, key in (("Harnais", "byHarness"), ("Agent", "byAgent"), ("Modèle", "byModel")):
+        for name, group in report[key].items():
+            print(label, display(name), summary(group))
+
+
+def show_activation(call, query, args):
+    result = call(args.action, systemStartId=query["systemStartId"], activationId=args.activation_id)
+    if args.action == "session":
+        if result["systemStartId"] != query["systemStartId"] or result["activationId"] != args.activation_id:
+            raise RuntimeError("La session ne correspond pas à cette activation.")
+        print("Session", display(result, indent=2))
+        return
+    response = result["response"]
+    if response is None:
+        print("Aucune réponse acceptée.")
+        return
+    print("Réponse acceptée", display(response["finishedBy"]))
+    print("Texte", display(response.get("text")))
+    for name, raw in response["results"].items():
+        print("Résultat", display(name), display_message(raw))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     controls = ("pause", "resume", "stop")
-    parser.add_argument("action", choices=["start", "status", "watch", "review", *controls])
+    details = ("session", "response")
+    parser.add_argument("action", choices=["start", "status", "watch", "review", *controls,
+                                          "sessions", *details, "usage"],
+                        help="sessions liste les activations, session détaille un travail, "
+                        "response lit son résultat accepté et usage récapitule la consommation")
     parser.add_argument("request", help="identifiant stable de la demande de démarrage")
     parser.add_argument("--data", required=True, help="répertoire du serveur local")
     parser.add_argument("--host", default="argentic-host", help="chemin du binaire")
@@ -658,7 +745,8 @@ def main():
     parser.add_argument("--entry-file", help="avec start, fichier du message JSON d’entrée en UTF-8")
     parser.add_argument("--operation-id", help="clé stable obligatoire pour pause, resume et stop. "
                         "Chaque arrêt exige une clé unique pour tout le répertoire de données")
-    parser.add_argument("--activation-id", help="avec pause ou resume, cibler une activation de status")
+    parser.add_argument("--activation-id", help="identifiant affiché par sessions, obligatoire pour "
+                        "session et response, facultatif pour pause et resume")
     args = parser.parse_args()
     if args.all_requests and args.action != "review":
         parser.error("--all-requests s’utilise avec review")
@@ -669,10 +757,12 @@ def main():
             parser.error("Indiquez --operation-id pour cette commande.")
     elif args.operation_id is not None:
         parser.error("--operation-id s’utilise avec pause, resume ou stop")
+    if args.action in details and args.activation_id is None:
+        parser.error("Indiquez --activation-id à partir de la liste sessions")
     if args.activation_id is not None and (
-        args.action not in ("pause", "resume") or not args.activation_id.strip()
+        args.action not in ("pause", "resume", *details) or not args.activation_id.strip()
     ):
-        parser.error("--activation-id exige un identifiant non vide et la commande pause ou resume")
+        parser.error("--activation-id exige un identifiant non vide et pause, resume, session ou response")
     with connection(args) as call:
         run = locate(call, args)
         identity = run["receipt"]["identity"]
@@ -681,6 +771,12 @@ def main():
         print("Exécution", display(query), flush=True)
         if args.action in controls:
             return control(call, query, args)
+        if args.action == "sessions":
+            return show_sessions(call, query)
+        if args.action in details:
+            return show_activation(call, query, args)
+        if args.action == "usage":
+            return show_usage(call, query)
         if args.action == "status":
             return observe(call, query, False, {}, once=True)
         if args.action == "start":

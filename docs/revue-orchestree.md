@@ -107,8 +107,9 @@ confirmation dans `watch`. En cas de fin physique incertaine, consultez
 la [procédure de l’hôte](../crates/argentic-runtime/HOST.md#commands).
 
 Pour interrompre uniquement un agent, copiez dans `--activation-id`
-l’identifiant complet affiché par `status`. Avec cette option, `pause`
-envoie `interruptWork` et `resume` envoie `resumeWork`. Attendez l’état
+l’identifiant complet affiché par [`sessions`](#consulter-les-agents-et-leurs-résultats).
+Avec cette option, `pause` envoie `interruptWork` et `resume` envoie
+`resumeWork`. Attendez l’état
 « suspendu » avant de reprendre. Les pauses nécessitent AgSDL 0.4.0
 ou une édition ultérieure prise en charge et des harnais compatibles.
 Claude Code, OpenCode et les exécutions avec serveurs MCP ne prennent pas
@@ -181,6 +182,52 @@ Le client décode `flowJson` et affiche
 `resolution.answer` à `null`. Le bilan distingue une échéance dépassée,
 une décision annulée et un choix accepté. Un reçu de dépôt seul ne vaut
 pas décision.
+
+## Consulter les agents et leurs résultats
+
+`sessions` liste toutes les activations d’agents, y compris les travaux
+en file et les tours terminés. La liste peut dépasser 100 éléments.
+Le client parcourt les pages d’une même révision avant de les afficher.
+Si les activations changent à chaque tentative, relancez la commande.
+
+```sh
+client sessions revue-1
+client usage revue-1
+```
+
+Choisissez une activation d’après son agent et son étape. Exécutez les
+deux lignes suivantes. Collez après l’invite la valeur qui suit
+`Activation`, guillemets internes compris, puis appuyez sur Entrée.
+
+```sh
+printf 'Identifiant d’activation > '
+IFS= read -r activation
+```
+
+Si un identifiant contient un caractère non imprimable, le client le
+signale par `Activation (chaîne JSON)`. Décodez alors la chaîne JSON avant
+de la passer en argument.
+
+```sh
+client session revue-1 --activation-id "$activation"
+client response revue-1 --activation-id "$activation"
+```
+
+`session` affiche le harnais et le modèle capturés, l’admission, l’état de
+l’instance et la disponibilité du résultat. Seule la commande `response`
+affiche le [tour accepté](harness-sessions.md#récupérer-la-réponse-acceptée).
+Ce contenu peut être privé. Une réponse acceptée avec `Texte null` indique
+un tour silencieux qui peut avoir produit des résultats nommés. Le message
+« Aucune réponse acceptée » peut aussi correspondre à un travail en cours,
+annulé ou en échec.
+
+`usage` affiche le total puis trois ventilations des mêmes admissions, par
+harnais, agent et modèle. Ne les additionnez pas. Les nombres de jetons
+et le coût déclaré en milliardièmes de dollar conservent chacun leur
+[couverture](usage.md#interpréter-la-couverture). Une valeur `partial`
+est un sous-total. Une mesure `unknown` ne permet pas de conclure à zéro.
+Ces quatre commandes restent en lecture seule après la fin de l’exécution
+et après réouverture de l’hôte.
 
 ## Examiner les demandes d’un agent
 

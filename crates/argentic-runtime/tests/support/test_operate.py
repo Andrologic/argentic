@@ -24,6 +24,7 @@ def pending(name):
 
 def first(name, *, open_choice=True):
     projection = {
+        "scope": QUERY, "total": "101", "revision": name,
         "items": [{"kind": "path"}] * 100, "verdict": None, "stopping": False,
         "nextPage": {"scope": QUERY, "offset": 100, "revision": name},
     }
@@ -31,7 +32,7 @@ def first(name, *, open_choice=True):
     if open_choice:
         rows[0] = pending(name)
     humans = {
-        "scope": SCOPE, "requests": rows,
+        "scope": SCOPE, "total": "65", "requests": rows,
         "nextPage": {"scope": SCOPE, "offset": 64, "cursor": name},
     }
     return {"cursor": {"stamp": name}, "changes": [], "hasMore": False,
@@ -40,7 +41,7 @@ def first(name, *, open_choice=True):
 
 def steps(name):
     activation = {"kind": "activation", "value": {"step": [name], "phase": "running"}}
-    return {"items": [activation], "nextPage": None}
+    return {"scope": QUERY, "total": "101", "revision": name, "items": [activation], "nextPage": None}
 
 
 def human(kind, **content):
@@ -157,6 +158,9 @@ class OperatorCommands(unittest.TestCase):
             ["stop", "--activation-id", "agent", "--operation-id", "stop"],
             ["review", "--operation-id", "new"], ["status", "--all-requests"],
             ["watch", "--entry-file", "message.json"],
+            ["session"], ["response"], ["session", "--activation-id", ""],
+            ["response", "--activation-id", "  "], ["sessions", "--activation-id", "work"],
+            ["usage", "--entry-file", "message.json"],
         ]:
             argv = ["operate.py", flags[0], "demo", "--data", "data", *flags[1:]]
             with patch("sys.argv", argv), patch("subprocess.Popen") as proxy:
@@ -177,6 +181,100 @@ class OperatorCommands(unittest.TestCase):
                 self.assertIn("Décision en attente" if state == "running" else "unsettled", out.getvalue())
                 self.assertNotIn("subscribe", [item.args[0] for item in call.call_args_list])
                 prompt.assert_not_called()
+
+
+class OperatorReadouts(unittest.TestCase):
+    def invoke(self, action, replies, *flags):
+        run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}
+        call = Mock(side_effect=[{"runs": [run]}, *replies])
+        argv = ["operate.py", action, "demo", "--data", "data", *flags]
+        with patch.dict(client.main.__globals__, connection=lambda args: nullcontext(call)):
+            with patch("sys.argv", argv), redirect_stdout(io.StringIO()) as out, patch("builtins.input") as prompt:
+                client.main()
+                prompt.assert_not_called()
+        self.assertEqual(call.call_args_list[0].args, ("lookupRun",))
+        return out.getvalue(), call.call_args_list[1:]
+
+    def test_sessions_enumerate_completed_agents_and_restart_from_a_changed_page(self):
+        def agent(index):
+            return {"kind": "activation", "value": {
+                "id": f'["s","f","entry","activation",{index}]', "step": ["read"], "phase": "done",
+                "agent": "Pierre", "workText": "PRIVATE", "message": {"value": "PRIVATE"},
+            }}
+
+        old = first("old")["snapshot"]["projection"]
+        old["items"][0] = agent(999)
+        current = first("new")["snapshot"]["projection"]
+        current["items"] = [agent(i) for i in range(100)]
+        last = dict(steps("new"), items=[agent(100)])
+        out, calls = self.invoke("sessions", [old, client.PageChanged(), current, last])
+        self.assertEqual([item.args[0] for item in calls], ["inspect"] * 4)
+        self.assertEqual(calls[2].kwargs, {"query": QUERY})
+        self.assertEqual(calls[3].kwargs["continuation"], current["nextPage"])
+        ids = [line.removeprefix("Activation ") for line in out.splitlines() if line.startswith("Activation ")]
+        self.assertEqual(ids, [agent(i)["value"]["id"] for i in range(101)])
+        self.assertNotIn("PRIVATE", out)
+
+    def test_sessions_refuse_an_incomplete_inventory_or_a_stalled_cursor(self):
+        page = first("v")["snapshot"]["projection"]
+        for replies in [
+            [dict(page, nextPage=None)], [page, page], [page, steps("other")],
+            [page, client.PageChanged()] * 3,
+        ]:
+            with self.assertRaises(RuntimeError):
+                self.invoke("sessions", replies)
+
+    def test_control_characters_in_activation_ids_are_escaped_without_losing_the_id(self):
+        identifier = '["run","\u202edirection","activation",0]'
+        page = dict(steps("current"), total="1")
+        page["items"][0]["value"].update(agent="reader", id=identifier)
+        out, _ = self.invoke("sessions", [page])
+        self.assertNotIn("\u202e", out)
+        self.assertIn("Activation (chaîne JSON) " + json.dumps(identifier), out)
+
+    def test_session_and_response_target_only_the_explicit_activation(self):
+        args = {"systemStartId": "run", "activationId": '["s","f","entry","activation",0]'}
+        flags = ["--activation-id", args["activationId"]]
+        out, calls = self.invoke("session", [dict(args, response="available")], *flags)
+        self.assertEqual(calls[0].args, ("session",))
+        self.assertEqual(calls[0].kwargs, args)
+        self.assertIn("available", out)
+        with self.assertRaisesRegex(RuntimeError, "activation"):
+            self.invoke("session", [dict(args, activationId="other")], *flags)
+        raw = '{"amount":9007199254740993.00,"tag":"12","marker":-0}'
+        for response, text in [
+            (None, "Aucune réponse acceptée."),
+            ({"text": None, "finishedBy": "turnEnded", "results": {}}, "Texte null"),
+            ({"text": "\x1b[2J", "finishedBy": "submit", "results": {"report": raw}}, raw),
+        ]:
+            out, calls = self.invoke("response", [{"response": response}], *flags)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0].args, ("response",))
+            self.assertEqual(calls[0].kwargs, args)
+            self.assertIn(text, out)
+            self.assertNotIn("\x1b", out)
+
+    def test_usage_displays_coverage_for_all_groups_from_one_page(self):
+        measures = {
+            "inputTokens": {"coverage": "complete", "value": "123456789012345678901234"},
+            "outputTokens": {"coverage": "partial", "value": "0"},
+            "costNanoUsd": {"coverage": "unknown", "value": None},
+        }
+        totals = dict(activations="101", partial="1", missing="0", inconsistent="0", metrics=measures)
+        report = dict(scope=QUERY, revision="7", totals=totals, detailsTruncated=True,
+                      byHarness={"opencode": totals}, byAgent={"author": totals},
+                      byModel={"tiny": totals}, activations=[{"activationId": "PRIVATE"}])
+        out, calls = self.invoke("usage", [report])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].args, ("usage",))
+        self.assertEqual(calls[0].kwargs, {"query": QUERY})
+        for label in ["Total", 'Harnais "opencode"', 'Agent "author"', 'Modèle "tiny"']:
+            line, = [line for line in out.splitlines() if line.startswith(label + " ")]
+            actual = json.loads(line[len(label):])
+            self.assertEqual(actual["activations"], "101")
+            for name, value in measures.items():
+                self.assertEqual(actual[name], value)
+        self.assertNotIn("PRIVATE", out)
 
 
 class HumanReview(unittest.TestCase):
@@ -367,7 +465,7 @@ class HumanReview(unittest.TestCase):
 class ReviewPagination(unittest.TestCase):
     @patch("subprocess.Popen")
     def test_only_the_latest_complete_pair_of_lists_can_prompt_a_person(self, popen):
-        requests = {"requests": [pending("last")], "nextPage": None}
+        requests = {"scope": SCOPE, "total": "65", "requests": [pending("last")], "nextPage": None}
         replaced = first("current", open_choice=False)
         replaced["snapshot"]["reason"] = "expired"
         script = [
