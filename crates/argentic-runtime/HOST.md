@@ -1692,7 +1692,10 @@ behavior. Keys are scoped to a run. Reuse the same scope, request ID, revision
 and answer to recover the original receipt, including after the request
 closes or the host restarts. Keep the same encoded `answerJson` on a retry
 of a question. Reusing the key for a different payload returns `CONFLICT`
-at `answerId`. The receipt attests durable submission. Read `humans` to
+at `answerId`. Receipt lookup, replay and recovery check the original
+submission, including the request and its source. A mismatched receipt
+returns `CORRELATION`. Only an open request accepts a new answer.
+The receipt attests durable submission. Read `humans` to
 check the outcome. An application-owned `Engine` pool needs the
 [answer ID table](assets/schema/human_answer_ids.sql) in its own migration
 history before accepting keyed submissions.

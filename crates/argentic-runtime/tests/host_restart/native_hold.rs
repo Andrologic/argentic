@@ -106,6 +106,9 @@ async fn exercise(boundary: Boundary, pause_run: bool, stop: bool) {
         assert_eq!(host.result(decision).await, receipt);
         let page = host.result(json!({"op":"humans","scope":scope})).await;
         assert_eq!(page["requests"][0]["status"], "resolved");
+        let mut repeat = answer(&scope, &page["requests"][0], "change-plan");
+        repeat["input"]["answer"] = json!({"kind":"decision","decision":"no","comment":""});
+        assert_eq!(host.send(repeat).await["error"]["code"], "CORRELATION");
         assert_eq!(
             host.result(session.clone()).await["operator"]["kind"],
             "held"

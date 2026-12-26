@@ -25,6 +25,90 @@ async fn settled_report(host: &mut Process, scope: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn receipts_for_identical_answers_cannot_be_exchanged_between_visits() {
+    let temp = fixture_for_contract(
+        "agsdl-0.7.0",
+        json!({
+            "entry":"first","steps":{
+                "first":{"type":"approval","title":"Review","next":{"yes":"second"}},
+                "second":{"type":"approval","title":"Review","next":{"yes":"last"}},
+                "last":{"type":"approval","title":"Leave open","next":{"yes":[]}}
+            }
+        }),
+    );
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (identity, scope) = start(&mut before).await;
+    let mut submissions = Vec::new();
+    let mut receipts = Vec::new();
+    let mut previous = None;
+    for key in ["one", "two"] {
+        let request = before.approval(&scope, previous.as_ref()).await;
+        previous = Some(request["id"].clone());
+        let input = answer(&scope, &request, key);
+        let receipt = before.result(input.clone()).await;
+        assert_eq!(before.result(input.clone()).await, receipt);
+        receipts.push(receipt["receipt"].as_str().unwrap().to_owned());
+        submissions.push(input);
+    }
+    assert_ne!(receipts[0], receipts[1]);
+    before.approval(&scope, previous.as_ref()).await;
+    assert_eq!(
+        settled_report(&mut before, &scope).await["status"],
+        "consistent"
+    );
+    before.child.kill().await.unwrap();
+
+    // A copy with transposed receipts still satisfies every foreign key.
+    let mut db = fixture_connection(root).await;
+    let mut tx = db.begin().await.unwrap();
+    let ddl: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_schema WHERE name='engine_human_answer_id_immutable'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("DROP TRIGGER engine_human_answer_id_immutable")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let changed = sqlx::query(
+        "UPDATE engine_human_answer_ids SET receipt_id=CASE answer_id WHEN 'one' THEN ? ELSE ? END",
+    )
+    .bind(&receipts[1])
+    .bind(&receipts[0])
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 2);
+    sqlx::query(sqlx::AssertSqlSafe(ddl))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(sqlx::query("PRAGMA foreign_key_check")
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap()
+        .is_none());
+    tx.commit().await.unwrap();
+    db.close().await.unwrap();
+
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(owner_transfers(root).await, 0);
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
+    let report = settled_report(&mut after, &scope).await;
+    assert_eq!(report["status"], "diverged", "{report}");
+    assert_eq!(report["difference"], "human");
+    for input in submissions {
+        let refused = after.send(input).await;
+        assert_eq!(refused["error"]["code"], "CORRELATION", "{refused}");
+        assert!(!receipts.iter().any(|id| refused.to_string().contains(id)));
+    }
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn read_only_replay_checks_active_and_settled_runs_without_disclosing_a_mismatch() {
     let temp = fixture_for_contract("agsdl-0.7.0", wait_flow(3_600_000));
     let root = temp.path();

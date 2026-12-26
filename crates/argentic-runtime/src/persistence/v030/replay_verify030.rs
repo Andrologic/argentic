@@ -582,6 +582,22 @@ async fn verify_flow(
     let plan: FlowPlan030 = parse("run.plan", plan_json)?;
     let source: Value = parse("run.source", run.try_get("source_json").map_err(storage)?)?;
     equal("run.source", &plan.source, &source)?;
+    // Keyed answers are written atomically with the native submission.
+    // They can be checked even when an unfinished clock ticket prevents
+    // ordinary recovery from replaying the full human projection.
+    crate::engine::human::answer_keys::verify(db, system, invocation)
+        .await
+        .map_err(|error| {
+            if error.code == "STORAGE" {
+                storage(error)
+            } else {
+                mismatch(
+                    "human.answerId",
+                    "matching submission and receipt",
+                    error.code,
+                )
+            }
+        })?;
     let mut stored: FlowState030 = parse("run.state", run.try_get("state_json").map_err(storage)?)?;
     equal("run.identity", &identity, &stored.identity)?;
     flow_store030::hydrate_event_records(db, &mut stored)

@@ -59,29 +59,7 @@ pub(crate) struct HumanAnswerKey {
     pub payload_sha256: String,
 }
 
-impl HumanAnswerKey {
-    pub(crate) async fn read_receipt(
-        &self,
-        pool: &SqlitePool,
-        system_id: &str,
-    ) -> Result<Option<String>> {
-        let stored: Option<(String, String)> =
-            sqlx::query_as("SELECT payload_sha256,receipt_id FROM engine_human_answer_ids WHERE system_id=? AND answer_id=?")
-                .bind(system_id)
-                .bind(&self.id)
-                .fetch_optional(pool)
-                .await?;
-        match stored {
-            Some((digest, receipt)) if digest == self.payload_sha256 => Ok(Some(receipt)),
-            Some(_) => Err(failure(
-                "CONFLICT",
-                "answerId",
-                "answerId was already used with a different submission",
-            )),
-            None => Ok(None),
-        }
-    }
-}
+pub(crate) mod answer_keys;
 pub(crate) use crate::persistence::human_answer030::human_comment_is_empty030;
 pub use crate::persistence::human_answer030::HumanAnswer030;
 #[derive(Clone, Copy)]
@@ -833,7 +811,10 @@ impl HumanBroker030 {
         )?;
         let row = self.request_row(&mut tx, &input.request_id).await?;
         require(
-            row.try_get::<&str, _>("revision")? == input.expected_revision,
+            row.try_get::<&str, _>("revision")? == input.expected_revision
+                && input.expected_revision == "0"
+                && row.try_get::<Option<&str>, _>("resolution_json")?.is_none()
+                && row.try_get::<&str, _>("delivery")? == "pending",
             "Stale human revision",
         )?;
         let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
