@@ -198,7 +198,8 @@ messages, `sessions` affiche les remises par identifiant. Le champ
 enregistrée pour cette clé. Tant que l’exécution reste active, une commande
 en cours peut encore aboutir. Une livraison ne lève pas la pause globale
 (`paused`). Une attestation d’arrêt par un opérateur (`stopAttested`)
-ne confirme pas la remise du message.
+ne confirme pas la remise du message. L’incertitude sur la fin physique
+du travail (`terminationUncertain`) peut subsister après cette attestation.
 
 Si vous répétez volontairement `deliver`, conservez la même clé, la même
 cible, le même mode et le fichier exact, espaces, nombres et fins de ligne
@@ -209,7 +210,9 @@ En AgSDL 0.4.0 et ultérieur, `delivered` indique la remise à l’exécuteur ou
 la confirmation du guidage. Dans les journaux AgSDL 0.3.0, `delivered`
 peut apparaître dès l’ordre de démarrage, avant l’admission du travail
 par l’hôte (`admitted`). L’admission ne garantit pas qu’une requête a
-atteint le fournisseur.
+atteint le fournisseur. Le statut `consumed` indique que le travail a
+produit un résultat ou que le guidage a été confirmé. Ce résultat peut
+être un échec. Vérifiez le verdict avant de conclure à un succès.
 
 Pour `steer`, `targetActivationId` indique le travail visé et
 `steeredInto` celui qui a confirmé la réception. Un retour en file
