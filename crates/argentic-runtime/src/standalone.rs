@@ -3191,6 +3191,7 @@ mod tests {
         adapter_id: &'static str,
         module: String,
         runs: Arc<Mutex<Vec<(String, String)>>>,
+        submit: fn(&crate::harness::AgentWork030, usize) -> Value,
     }
 
     impl crate::harness::HarnessAdapter030 for RoutingAdapter {
@@ -3257,14 +3258,16 @@ mod tests {
             events: crate::harness::WorkEventSink030,
             cancel: tokio_util::sync::CancellationToken,
         ) -> futures::future::BoxFuture<'static, Result<()>> {
-            self.runs
-                .lock()
-                .unwrap()
-                .push((self.id.into(), work.attempt.agent().into()));
+            let count = {
+                let mut runs = self.runs.lock().unwrap();
+                runs.push((self.id.into(), work.attempt.agent().into()));
+                runs.len()
+            };
+            let arguments = (self.submit)(&work, count).to_string();
             Box::pin(async move {
                 events
                     .emit(
-                        json!({"kind":"submit","callId":"result","argumentsJson":"{}"}),
+                        json!({"kind":"submit","callId":"result","argumentsJson":arguments}),
                         &cancel,
                     )
                     .await?;
@@ -3323,6 +3326,7 @@ mod tests {
                     adapter_id,
                     module,
                     runs: runs.clone(),
+                    submit: |_, _| json!({}),
                 }))
                 .unwrap();
         }

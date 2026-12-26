@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from urllib import error, request
@@ -50,7 +51,9 @@ else:
     headers = server["headers"]
     resume = "--session"
 
-if "Continue instance" in data or data.startswith("Correct the result"):
+review = Path(__file__).with_suffix(".review").exists()
+continuation = "Continue instance" in data or data.startswith("Correct the result")
+if continuation or (review and "COMMENT-" in data):
     assert flag(resume) == session and (home / "prior").is_file()
 else:
     assert resume not in sys.argv and not (home / "prior").exists()
@@ -128,7 +131,24 @@ else:
     if "Read memo" in data:
         assert "handoff text" in tool("read", path="memo.txt")
         assert "restricted" not in tool("read", True, path="private.txt")
-if "Omit submission" in data:
+if review:
+    if claude:
+        counter = home / "round"
+        version = int(counter.read_text()) + 1 if counter.exists() else 1
+        if version > 1:
+            for name in ("COMMENT", "REVIEW-CODEX", "REVIEW-OPENCODE", "DRAFT"):
+                assert f"{name}-{version - 1}" in data
+        counter.write_text(str(version))
+        tool("agsdl_submit_result", results={"proposition": f"DRAFT-{version}"})
+    else:
+        assert "REVIEW-CODEX-" not in data and "COMMENT-" not in data
+        drafts = set(re.findall(r"DRAFT-(\d+)", data))
+        assert len(drafts) == 1
+        version = drafts.pop()
+        tool("agsdl_submit_result", results={"rapport": {
+            "avis": "favorable", "motif": f"REVIEW-OPENCODE-{version}", "corrections": []}})
+    text = "Ready."
+elif "Omit submission" in data:
     text = "Incomplete."
 else:
     tool("agsdl_submit_result", True, results={"report": {}})
@@ -138,11 +158,12 @@ else:
 if "Wrong session" in data:
     session = "different"
 if claude:
+    turns = version if review else (2 if resume in sys.argv else 1)
     emit(type="assistant", session_id=session, message={"content": "not a final response"})
     emit(type="result", subtype="error_max_turns" if "Turn limit" in data else "success",
          is_error="Turn limit" in data, session_id=session,
          usage=dict(input_tokens=10, output_tokens=4, cache_read_input_tokens=3,
-                    cache_creation_input_tokens=1), total_cost_usd=0.002 if resume in sys.argv else 0.001,
+                    cache_creation_input_tokens=1), total_cost_usd=turns * 0.001,
          stop_reason="end_turn", terminal_reason="completed", result=text)
 else:
     part = dict(sessionID=session, messageID="m1")

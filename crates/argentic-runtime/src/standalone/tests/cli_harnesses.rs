@@ -2,6 +2,9 @@ use super::*;
 use crate::harness::{CliConfig030, CliHarness030};
 use CliHarness030::{ClaudeCode, OpenCode};
 
+#[path = "review_workflow.rs"]
+mod review_workflow;
+
 fn profile(kind: CliHarness030, url: &str) -> CliConfig030 {
     let (model, endpoint) = match kind {
         ClaudeCode => ("claude-sonnet-4-6", url.trim_end_matches("/v1")),
@@ -370,6 +373,7 @@ async fn mixed_cli_and_codex_workflow_routes_instances_tools_and_verified_result
             adapter_id: api::CODEX_ADAPTER,
             module: api::codex_module().into_string(),
             runs: runs.clone(),
+            submit: |_, _| json!({}),
         }))
         .unwrap();
     let host = f
