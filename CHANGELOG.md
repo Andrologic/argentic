@@ -41,7 +41,8 @@
 - Standalone hosts retain up to 4,096 committed changes per run. Rust
   clients can bootstrap both the run and its human requests in one read,
   then reconnect using a durable cursor. Back up the private directory
-  before upgrading to `standalone-022`. Failed agent sessions can expose
+  before upgrading to `standalone-023`. The host indexes opening and answer
+  tickets by human request ID. Failed agent sessions can expose
   an optional `executorFailureCode` alongside the AgSDL work failure code.
   The host retains a private digest for each new Codex thread to detect
   reuse across runs and restarts. Linux ARM64 now supports authored flow

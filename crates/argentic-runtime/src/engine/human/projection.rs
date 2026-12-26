@@ -150,8 +150,8 @@ pub(crate) async fn read_on(
     } else {
         (0, None)
     };
-    // Seek by retained insertion order. Resolve only the newest answer and the
-    // machine clock rows that belong to each request on the selected page.
+    // Older hosts could record a rejected submission after accepting a
+    // different answer. Prefer the accepted one, then the newest pending one.
     let rows = sqlx::query(
         "WITH page AS MATERIALIZED (
             SELECT rowid FROM engine_flow030_human_requests
@@ -180,7 +180,7 @@ pub(crate) async fn read_on(
          LEFT JOIN engine_flow030_human_submissions s ON s.rowid=(
              SELECT rowid FROM engine_flow030_human_submissions
              WHERE system_id=r.system_id AND invocation_id=r.invocation_id
-                AND request_id=r.request_id ORDER BY rowid DESC LIMIT 1
+                AND request_id=r.request_id ORDER BY (accepted IS 1) DESC,rowid DESC LIMIT 1
          )
          ORDER BY r.rowid",
     )
@@ -226,6 +226,28 @@ pub(crate) async fn read_on(
                     "message":null,"choices":[],"plan":CONTENT_UNAVAILABLE,"question":CONTENT_UNAVAILABLE})
             });
         let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
+        if kind == "approval"
+            && !readable
+            && (row.try_get::<Option<&str>, _>("receipt_id")?.is_some()
+                || row.try_get::<Option<&str>, _>("resolution_json")?.is_some())
+        {
+            // There is no trustworthy receipt to put in the typed decision.
+            // Keep the row and its place on the page, without inventing one.
+            requests.push(PublicHumanRequest030 {
+                id,
+                revision: row.try_get("revision")?,
+                status: "unavailable".into(),
+                work_ids,
+                content: HumanContent030::Approval {
+                    message: "null".into(),
+                    title: CONTENT_UNAVAILABLE.into(),
+                    description: "The decision cannot be verified.".into(),
+                    choices: Vec::new(),
+                },
+                flow_json: None,
+            });
+            continue;
+        }
         let resolution: Option<Value> = row
             .try_get::<Option<String>, _>("resolution_json")?
             .map(|s| argentic_core::durable_json::value(&s))

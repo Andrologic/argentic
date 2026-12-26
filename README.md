@@ -55,8 +55,8 @@ reprise si un effet externe reste incertain.
 
 Avant d’ouvrir une base existante avec cette version de développement,
 arrêtez l’hôte et sauvegardez son répertoire privé. Les migrations
-vers `standalone-022` ajoutent le journal des changements, le suivi de
-l’horloge des demandes humaines, les catégories d’échec des exécuteurs
+vers `standalone-023` ajoutent le journal des changements, le suivi et
+l’index des décisions humaines, les catégories d’échec des exécuteurs
 et les empreintes des conversations Codex pour isoler les exécutions d’un même hôte.
 [Guide du serveur local](crates/argentic-runtime/HOST.md#local-server-and-multiple-clients)
 et [retour à la révision 017](crates/argentic-runtime/HOST.md#roll-back-to-standalone-017).

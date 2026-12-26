@@ -60,13 +60,17 @@ async fn approval_preserves_literal_json_keys_through_delivery_and_replay() {
 
 #[tokio::test]
 async fn altered_approval_is_hidden_and_refused_before_answer_and_on_reopen() {
+    reject_altered_approval(false).await;
+    reject_altered_approval(true).await;
+}
+
+async fn reject_altered_approval(change_id: bool) {
     let temp = fixture_for_contract("agsdl-0.7.0", wait_flow(3_600_000));
     let root = temp.path();
     let mut before = Process::open(root, POLICY, true).await;
     let (identity, scope) = start(&mut before).await;
     let original = before.approval(&scope, None).await;
     assert_eq!(original["content"]["title"], "Review");
-    let decision = answer(&scope, &original, "review");
     assert_eq!(
         settled_report(&mut before, &scope).await["status"],
         "consistent"
@@ -85,9 +89,12 @@ async fn altered_approval_is_hidden_and_refused_before_answer_and_on_reopen() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    let changed = sqlx::query(
-        "UPDATE engine_flow030_human_requests SET payload_json=replace(payload_json,'Review','PRIVATE')",
-    ).execute(&mut *tx).await.unwrap();
+    let update = if change_id {
+        "UPDATE engine_flow030_human_requests SET request_id='00000000-0000-4000-8000-000000000001'"
+    } else {
+        "UPDATE engine_flow030_human_requests SET payload_json=replace(payload_json,'Review','PRIVATE')"
+    };
+    let changed = sqlx::query(update).execute(&mut *tx).await.unwrap();
     assert_eq!(changed.rows_affected(), 1);
     sqlx::query(sqlx::AssertSqlSafe(ddl))
         .execute(&mut *tx)
@@ -97,16 +104,23 @@ async fn altered_approval_is_hidden_and_refused_before_answer_and_on_reopen() {
     db.close().await.unwrap();
 
     let redacted = before.approval(&scope, None).await;
-    assert_eq!(redacted["id"], original["id"]);
+    assert_eq!(redacted["id"] != original["id"], change_id);
     assert_eq!(redacted["content"]["title"], "Content unavailable");
     assert_eq!(redacted["content"]["choices"], json!([]));
     assert!(!redacted.to_string().contains("PRIVATE"));
-    let refused = before.send(decision).await;
+    let refused = before.send(answer(&scope, &redacted, "review")).await;
     assert_eq!(refused["error"]["code"], "CORRELATION", "{refused}");
     let report = verify(&mut before, &scope).await;
     assert_eq!(report["status"], "unsettled");
     assert_eq!(report["difference"], "human");
     before.child.kill().await.unwrap();
+    let mut db = fixture_connection(root).await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_human_submissions")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    db.close().await.unwrap();
 
     let mut after = Process::open(root, POLICY, true).await;
     assert_eq!(owner_transfers(root).await, 0);
@@ -123,6 +137,11 @@ async fn altered_approval_is_hidden_and_refused_before_answer_and_on_reopen() {
 
 #[tokio::test]
 async fn receipts_for_identical_answers_cannot_be_exchanged_between_visits() {
+    reject_transposed_receipts(false).await;
+    reject_transposed_receipts(true).await;
+}
+
+async fn reject_transposed_receipts(move_submissions: bool) {
     let temp = fixture_for_contract(
         "agsdl-0.7.0",
         json!({
@@ -159,6 +178,43 @@ async fn receipts_for_identical_answers_cannot_be_exchanged_between_visits() {
     // A copy with transposed receipts still satisfies every foreign key.
     let mut db = fixture_connection(root).await;
     let mut tx = db.begin().await.unwrap();
+    if move_submissions {
+        // Moving the two native submissions along with their keys preserves
+        // every payload digest. The clock still binds each original receipt.
+        sqlx::query("PRAGMA defer_foreign_keys=ON")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let ddl: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_schema WHERE name='engine_flow030_human_submission_immutable'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("DROP TRIGGER engine_flow030_human_submission_immutable")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let tmp = "swap".to_owned();
+        for (old, new) in [
+            (&receipts[0], &tmp),
+            (&receipts[1], &receipts[0]),
+            (&tmp, &receipts[1]),
+        ] {
+            sqlx::query(
+                "UPDATE engine_flow030_human_submissions SET receipt_id=? WHERE receipt_id=?",
+            )
+            .bind(new)
+            .bind(old)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query(sqlx::AssertSqlSafe(ddl))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
     let ddl: String = sqlx::query_scalar(
         "SELECT sql FROM sqlite_schema WHERE name='engine_human_answer_id_immutable'",
     )
@@ -196,6 +252,16 @@ async fn receipts_for_identical_answers_cannot_be_exchanged_between_visits() {
     let report = settled_report(&mut after, &scope).await;
     assert_eq!(report["status"], "diverged", "{report}");
     assert_eq!(report["difference"], "human");
+    let page = after.result(json!({"op":"humans","scope":scope})).await;
+    for row in &page["requests"].as_array().unwrap()[..2] {
+        if move_submissions {
+            assert_eq!(row["status"], "unavailable");
+            assert!(row.get("flowJson").is_none());
+            assert_eq!(row["content"]["choices"], json!([]));
+        } else {
+            assert_eq!(row["status"], "consumed");
+        }
+    }
     for input in submissions {
         let refused = after.send(input).await;
         assert_eq!(refused["error"]["code"], "CORRELATION", "{refused}");

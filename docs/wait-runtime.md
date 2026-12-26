@@ -50,10 +50,15 @@ encore été revendiquée et si aucune lecture de contenu n’a commencé.
 Il vérifie toute attestation de source existante et conserve la sortie
 du producteur, même si une seconde coupure survient pendant l’attente.
 
-Dans ce profil, l’hôte reconstitue aussi chaque approbation à partir du
+Pour chaque édition, l’hôte reconstitue les approbations à partir du
 plan et du message d’origine. Il vérifie le titre, la description, les
-choix, l’étape et le travail, y compris pour les décisions passées. Une
-approbation d’entrée encore en file doit être restée sans remise.
+choix, l’étape, l’échéance et le travail, y compris pour les décisions
+passées. L’événement d’ouverture lie la demande à sa visite. L’événement
+de réponse lie le reçu à cette demande et à la réponse déposée.
+En cas de désaccord, l’hôte refuse la reprise. Une décision dont la
+preuve est incohérente porte le statut `unavailable` et son contenu reste
+masqué. Une approbation d’entrée encore en file doit être restée sans
+remise.
 
 L’hôte peut terminer le dernier calcul de l’horloge lors de l’ouverture
 d’une demande ou de l’enregistrement d’une réponse. La réservation doit

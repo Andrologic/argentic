@@ -12,7 +12,7 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "standalone-022";
+pub const SCHEMA_REVISION: &str = "standalone-023";
 const LEGACY_REVISION: &str = "post-042";
 const REVISION_SCHEMA: &str =
     "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
@@ -224,6 +224,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new(
         "022-codex-profile",
         include_str!("../assets/schema/codex_profile.sql"),
+    ),
+    Migration::new(
+        "023-human-event-request",
+        include_str!("../assets/schema/human_event_request.sql"),
     ),
 ];
 
@@ -836,6 +840,10 @@ mod tests {
             "022-codex-profile",
             "4aab94c155d4f066001a561de20c4ef2a061d726fba45e72e1c649ed0b18c401",
         ),
+        (
+            "023-human-event-request",
+            "0835838f6e643ed0f9b43e6f250a26605e93357f047afd9f279c67c470d1b8f0",
+        ),
     ];
 
     #[test]
@@ -1180,6 +1188,7 @@ mod tests {
                 "020-executor-failures",
                 "021-codex-bindings",
                 "022-codex-profile",
+                "023-human-event-request",
             ]
         );
         drop(connection);

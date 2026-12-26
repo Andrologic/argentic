@@ -17,7 +17,8 @@ QUERY = {**SCOPE, "snapshotId": "snapshot"}
 
 
 def pending(name):
-    return {"id": name, "status": "open", "flowJson": '{"content":{"kind":"flowChoice"}}'}
+    return {"id": name, "status": "open",
+            "flowJson": '{"content":{"kind":"flowChoice","choices":["yes","no"]}}'}
 
 
 def first(name, *, open_choice=True):
@@ -169,6 +170,24 @@ class OperatorDisplay(unittest.TestCase):
         resolution["accepted"] = False
         self.assertEqual(client.decision_outcome({"kind": "resolved", "resolution": resolution}),
                          "sans décision")
+
+    def test_unverified_decision_has_no_prompt_or_reported_choice(self):
+        requests = [{"id": "request", "status": "open",
+                     "flowJson": '{"content":{"kind":"flowChoice","choices":[]}}'}]
+        view = {"stopping": False, "verdict": None, "items": [], "nextPage": None}
+        humans = {"requests": requests, "nextPage": None}
+        page = {"cursor": "cursor", "snapshot": {"projection": view, "humans": humans}}
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "vérifié"):
+            client.observe(Mock(return_value=page), QUERY, True, set())
+        view["verdict"] = "interrupted"
+        requests[0] = {"id": "request", "status": "unavailable"}
+        metrics = {"inputTokens": None, "outputTokens": None, "costNanoUsd": None}
+        call = Mock(side_effect=[page, {"status": "diverged"}, page,
+                                 {"totals": {"metrics": metrics}}])
+        with redirect_stdout(io.StringIO()) as out:
+            client.observe(call, QUERY, False, set())
+            self.assertIn("Décision indisponible", out.getvalue())
+            self.assertNotIn("→", out.getvalue())
 
 
 if __name__ == "__main__":

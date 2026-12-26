@@ -36,6 +36,7 @@ fn require(ok: bool, message: &str) -> Result<()> {
 }
 pub(crate) mod answer_keys;
 pub(crate) mod presentation;
+mod tickets;
 mod validation;
 pub(crate) use validation::machine_remaining_ms030;
 
@@ -833,8 +834,8 @@ impl HumanBroker030 {
         )?;
         let payload: Value = argentic_core::durable_json::value(row.try_get("payload_json")?)?;
         let receipt_id = uuid();
-        let event = match &input.answer {
-            HumanAnswer030::Approval { choice, comment } => {
+        match &input.answer {
+            HumanAnswer030::Approval { choice, .. } => {
                 presentation::for_answer(
                     &mut tx,
                     &self.identity,
@@ -849,20 +850,18 @@ impl HumanBroker030 {
                             .is_some_and(|c| c.contains(&json!(choice))),
                     "Unknown approval choice",
                 )?;
-                json!({"kind":"approvalAnswer","requestId":input.request_id,"nativeReceiptId":receipt_id,"choice":choice,"comment":comment})
             }
-            HumanAnswer030::Decision { decision, comment } => {
+            HumanAnswer030::Decision { decision, .. } => {
                 require(
                     ["ask", "plan"].contains(&kind) && ["yes", "no"].contains(&decision.as_str()),
                     "Invalid binary decision",
                 )?;
-                json!({"kind":"answer","requestId":input.request_id,"nativeReceiptId":receipt_id,"answer":{"decision":decision,"comment":comment}})
             }
             HumanAnswer030::Question { .. } => {
                 require(kind == "question", "Not a protocol question")?;
-                json!({"kind":"answer","requestId":input.request_id,"nativeReceiptId":receipt_id,"answer":null})
             }
-        };
+        }
+        let event = tickets::answer_event(&input.request_id, &receipt_id, &input.answer);
         sqlx::query("INSERT INTO engine_flow030_human_submissions VALUES(?,?,?,?,?,?,?,NULL)")
             .bind(&self.identity.system_start_id)
             .bind(&self.identity.flow_invocation_id)

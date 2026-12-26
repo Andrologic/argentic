@@ -1691,6 +1691,9 @@ The host checks the title, description, choices, message, visit and deadline
 against the captured approval and its Start. If these disagree, `humans`
 keeps the request visible with unavailable content and no choices. A new
 answer fails with `CORRELATION`, and restart cannot adopt the run.
+If a submitted flow decision has no matching proof, the row reports
+`status: "unavailable"` and omits `flowJson`. Do not infer a choice from
+that row. Run `verify` to check the retained journal.
 Question answers use `{"kind":"question","answerJson":"..."}`. These are person
 submissions, not callbacks authorizing a physical response. The engine correlates
 and consumes them under its existing guards. A final result is validated by the
@@ -1704,7 +1707,10 @@ closes or the host restarts. Keep the same encoded `answerJson` on a retry
 of a question. Reusing the key for a different payload returns `CONFLICT`
 at `answerId`. Receipt lookup, replay and recovery check the original
 submission, including the request and its source. A mismatched receipt
-returns `CORRELATION`. Only an open request accepts a new answer.
+returns `CORRELATION`. Only an open request accepts a new answer. Earlier
+hosts could record a second submission at revision one and reject it
+during arbitration. Its original receipt remains retrievable, while
+`humans` shows the accepted answer.
 The receipt attests durable submission. Read `humans` to
 check the outcome. An application-owned `Engine` pool needs the
 [answer ID table](assets/schema/human_answer_ids.sql) in its own migration
@@ -2469,7 +2475,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-022` revision and the records in
+requests. The DDL, the `standalone-023` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -2498,7 +2504,11 @@ in resumable AgSDL 0.7.0 runs. Revision `standalone-022` checks new threads
 across all runs sharing this host database, even without automatic recovery.
 It preserves and checks earlier digests. A duplicate fails before the first
 turn on the reused thread. No native handle can be recovered from the binding
-table. Finish any such run before downgrading.
+table. Finish any such run before downgrading. Revision `standalone-023`
+indexes human clock tickets by request so a page can check its own
+approvals without scanning unrelated clock events. Embedders can install
+the [optional request index](assets/schema/human_event_request.sql) in
+their own migration.
 Close the host and back up the entire data directory. Restore a backup if the target
 version cannot read the retained runs, including their document editions.
 For compatible runs the following transaction discards the observation
@@ -2507,6 +2517,7 @@ Run it before either of the older downgrade procedures below.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS engine_flow030_human_event_request_v1;
 DROP TABLE IF EXISTS engine_codex_thread_bindings;
 DROP TABLE IF EXISTS engine_executor_failures;
 DROP TRIGGER IF EXISTS engine_change_private_call_open;
@@ -2529,7 +2540,7 @@ DROP TRIGGER engine_change_quarantine;
 DROP TRIGGER engine_change_stop_resolution;
 DROP VIEW engine_run_change_input;
 DROP TABLE engine_run_changes;
-DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures', '021-codex-bindings', '022-codex-profile');
+DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures', '021-codex-bindings', '022-codex-profile', '023-human-event-request');
 UPDATE argentic_schema_revision SET revision='standalone-017';
 COMMIT;
 ```

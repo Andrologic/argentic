@@ -277,7 +277,10 @@ def finish(call, query, page):
     else:
         print("Verdict du workflow", display(view["verdict"]))
     for request in page["snapshot"]["humans"]["requests"]:
-        flow = json.loads(request["flowJson"] or "{}")
+        if request["status"] == "unavailable":
+            print("Décision indisponible, le journal est incohérent.")
+            continue
+        flow = json.loads(request.get("flowJson") or "{}")
         if flow.get("content", {}).get("kind") == "flowChoice":
             print(display(flow["content"]["title"]), "→", decision_outcome(flow["state"]))
     print("Rejeu du journal (hors attestation)" if attested else "Rejeu", display(status))
@@ -364,10 +367,12 @@ def observe(call, query, interactive, seen):
         for request in humans["requests"]:
             if request["status"] != "open" or request["id"] in seen:
                 continue
-            flow = json.loads(request["flowJson"] or "{}")
+            flow = json.loads(request.get("flowJson") or "{}")
             content = flow.get("content", {})
             if content.get("kind") != "flowChoice":
                 raise RuntimeError("Une demande requiert le client complet de l’opérateur.")
+            if not content.get("choices"):
+                raise RuntimeError("Le contenu de la décision ne peut pas être vérifié.")
             if interactive and not view["stopping"]:
                 return request
             print("Décision en attente", display(content["title"]), flush=True)

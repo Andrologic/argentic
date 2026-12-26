@@ -133,6 +133,10 @@ fn approval_id(index: i64) -> String {
     format!("00000000-0000-4000-8000-{index:012}")
 }
 
+fn receipt_id(index: i64, attempt: i64) -> String {
+    format!("00000000-{attempt:04}-4000-8000-{index:012}")
+}
+
 async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i64) {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("INSERT INTO engine_flow030_clock(system_id,invocation_id,owner_epoch,generation,observed_ms) VALUES(?,?,'owner','generation','1')")
@@ -174,15 +178,82 @@ async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i
             VALUES(?,?,?,'approval',json_array(?),?,'0','{\"openedAtMs\":\"0\",\"timeoutMs\":\"86400000\"}')")
             .bind(system).bind(invocation).bind(approval_id(index)).bind(&visit).bind(payload.to_string())
             .execute(&mut *tx).await.unwrap();
+        let id = approval_id(index);
+        let opening = json!({"event":{"kind":"approval","requestId":id,"workId":visit,
+            "startedAtMs":"0","timeoutMs":"86400000","choices":["no","yes"]}});
+        sqlx::query("INSERT INTO engine_flow030_clock_events VALUES(?,?,?,?, '{}')")
+            .bind(system)
+            .bind(invocation)
+            .bind(&id)
+            .bind(json!({"eventJson":opening.to_string()}).to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        // The last request is waiting for arbitration. The others have an
+        // accepted decision followed by a rejected submission from an old host.
+        let submissions = if index + 1 == count {
+            [("no", Some(false)), ("yes", None)]
+        } else {
+            [("yes", Some(true)), ("no", Some(false))]
+        };
+        for (i, (choice, accepted)) in submissions.into_iter().enumerate() {
+            let receipt = receipt_id(index, (i + 1) as i64);
+            let now = (i + 1).to_string();
+            let answer = json!({"kind":"approval","choice":choice,"comment":""});
+            let event = json!({"nowMs":now,"event":{"kind":"approvalAnswer","choice":choice,
+                "comment":"","requestId":id,"nativeReceiptId":receipt}});
+            let output = accepted.map(|value| {
+                let result = json!({"nativeAnswers":[{"accepted":value,"requestId":id,"nativeReceiptId":receipt}]});
+                json!({"receiptJson":result.to_string()}).to_string()
+            });
+            sqlx::query("INSERT INTO engine_flow030_clock_events VALUES(?,?,?,?,?)")
+                .bind(system)
+                .bind(invocation)
+                .bind(&receipt)
+                .bind(json!({"eventJson":event.to_string()}).to_string())
+                .bind(output)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO engine_flow030_human_submissions VALUES(?,?,?,?,?,'person',?,?)",
+            )
+            .bind(system)
+            .bind(invocation)
+            .bind(&receipt)
+            .bind(&id)
+            .bind(&now)
+            .bind(answer.to_string())
+            .bind(accepted)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            if accepted == Some(true) {
+                let resolution = json!({"requestId":id,"answer":answer,"resolvedAtMs":now,
+                    "reason":"answer","expired":false,"workActions":[]})
+                .to_string();
+                sqlx::query(
+                    "UPDATE engine_flow030_human_requests
+                    SET revision='1',delivery='acknowledged',resolution_json=? WHERE request_id=?",
+                )
+                .bind(&resolution)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                sqlx::query("INSERT INTO engine_flow030_human_resolution_proofs VALUES(?,?,?,?,?)")
+                    .bind(system)
+                    .bind(invocation)
+                    .bind(&id)
+                    .bind(&receipt)
+                    .bind(resolution)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+        }
     }
-    sqlx::query("INSERT INTO engine_flow030_human_submissions
-        SELECT system_id,invocation_id,request_id || ':first',request_id,'1','person','{\"choice\":\"no\"}',0
-        FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=?")
-        .bind(system).bind(invocation).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO engine_flow030_human_submissions
-        SELECT system_id,invocation_id,request_id || ':last',request_id,'2','person','{\"choice\":\"yes\"}',NULL
-        FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=?")
-        .bind(system).bind(invocation).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
 }
 
@@ -376,6 +447,44 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
     let first = host.humans(scope.clone(), None).await.unwrap();
     assert_eq!(first.total, "65");
     assert_eq!(first.requests.len(), 64);
+    // Both old receipts remain retrievable. An answer sent at revision
+    // one and rejected by the clock cannot replace the accepted decision.
+    let facts = first.requests[0].flow_facts().unwrap().unwrap();
+    let api::HumanFlowState::Consumed {
+        receipt_id: accepted,
+        resolution,
+        ..
+    } = facts.state
+    else {
+        panic!("Expected an accepted decision");
+    };
+    assert_eq!(accepted, receipt_id(0, 1));
+    assert_eq!(
+        resolution.answer.unwrap().answer.as_str(),
+        r#"{"choice":"yes","comment":"","kind":"approval"}"#
+    );
+    for (revision, choice, attempt) in [("0", "yes", 1), ("1", "no", 2)] {
+        let answer = api::HumanSubmission {
+            scope: scope.clone(),
+            request_id: approval_id(0),
+            expected_revision: revision.into(),
+            answer_id: Some(choice.into()),
+            answer: api::HumanAnswer030::Approval {
+                choice: choice.into(),
+                comment: String::new(),
+            },
+        };
+        let receipt = receipt_id(0, attempt);
+        sqlx::query("INSERT INTO engine_human_answer_ids VALUES(?,'flow',?,?,?)")
+            .bind(system)
+            .bind(choice)
+            .bind(crate::engine::flow::digest(&answer).unwrap())
+            .bind(&receipt)
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        assert_eq!(host.submit_person(answer).await.unwrap().receipt, receipt);
+    }
     let next = first.next_page.unwrap();
     let mut tampered = next.clone();
     let (digest, rowid) = tampered.cursor.split_once(':').unwrap();
@@ -398,8 +507,11 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
     let api::HumanFlowState::Submitted { receipt_id, answer } = facts.state else {
         panic!("Expected a retained submission");
     };
-    assert_eq!(receipt_id, format!("{}:last", approval_id(64)));
-    assert_eq!(answer.answer.as_str(), r#"{"choice":"yes"}"#);
+    assert_eq!(receipt_id, self::receipt_id(64, 2));
+    assert_eq!(
+        answer.answer.as_str(),
+        r#"{"choice":"yes","comment":"","kind":"approval"}"#
+    );
     assert!(second.next_page.is_none());
 
     sqlx::query("UPDATE engine_flow030_human_submissions SET accepted=1 WHERE request_id=? AND received_ms='2'")
@@ -529,8 +641,8 @@ async fn human_pages_match_unpaged_approval_and_question_facts() {
             "kind":"available","scope":activation_scope,"activationId":"activation-0063"}}],
         "content":{"kind":"flowChoice","title":"Continue?","description":"",
             "messageJson":json!({"text":"a".repeat(2048)}).to_string(),"choices":["no","yes"]},
-        "state":{"kind":"submitted","receiptId":format!("{}:last", approval_id(63)),"answer":{
-            "answer":{"choice":"yes"},"origin":"person","receivedAtMs":"2"}},
+        "state":{"kind":"submitted","receiptId":receipt_id(63,2),"answer":{
+            "answer":{"kind":"approval","choice":"yes","comment":""},"origin":"person","receivedAtMs":"2"}},
         "clock":{"kind":"available","value":{"openedAtMs":"0","observedAtMs":"1",
             "timeoutMs":"86400000","works":[]}},
     });
