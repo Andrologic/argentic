@@ -23,6 +23,7 @@
         "limit": {
           "description": "Maximum number of concurrent reservations for this group.",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 1.0,
           "type": "integer"
         },
@@ -30,6 +31,10 @@
           "default": [],
           "description": "Empty selects all models on the listed harnesses.",
           "items": {
+            "minLength": 1,
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^[ \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[ \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+            },
             "type": "string"
           },
           "type": "array",
@@ -50,6 +55,7 @@
           "default": null,
           "description": "Maximum total reserved and physically active agent work.",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 1.0,
           "type": [
             "integer",
@@ -62,11 +68,19 @@
           },
           "default": {},
           "description": "Shared quotas by non-sensitive host-defined label.",
+          "propertyNames": {
+            "minLength": 1,
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^[ \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[ \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+            },
+            "type": "string"
+          },
           "type": "object"
         },
         "harnesses": {
           "additionalProperties": {
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 1.0,
             "type": "integer"
           },
@@ -92,12 +106,14 @@
         "bytes": {
           "description": "Maximum combined message bytes.",
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 1.0,
           "type": "integer"
         },
         "messages": {
           "description": "Maximum unprocessed messages.",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 1.0,
           "type": "integer"
         }
@@ -140,6 +156,7 @@
       "default": null,
       "description": "Active runs, including reserved and unconfirmed slots.",
       "format": "uint32",
+      "maximum": 4294967295,
       "minimum": 1.0,
       "type": [
         "integer",
@@ -150,6 +167,7 @@
       "default": null,
       "description": "Active work per run, including calls and human approvals.",
       "format": "uint32",
+      "maximum": 4294967295,
       "minimum": 1.0,
       "type": [
         "integer",
@@ -160,6 +178,7 @@
       "default": null,
       "description": "Simultaneous Start requests, including commit readback.",
       "format": "uint32",
+      "maximum": 4294967295,
       "minimum": 1.0,
       "type": [
         "integer",

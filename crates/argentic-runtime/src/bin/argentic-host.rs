@@ -152,11 +152,30 @@ fn limits_schema() -> serde_json::Value {
     // provides exactly these adapters. Validate the same schema we publish.
     let mut schema = serde_json::json!(schemars::schema_for!(HostLimits));
     let names = serde_json::json!({"enum": ["argentic", "codex", "claude-code", "opencode"]});
+    // Draft 7 validators may treat "format" as an annotation only.
+    for key in ["maxInFlightStarts", "maxActiveRuns", "maxActiveWorkPerRun"] {
+        schema["properties"][key]["maximum"] = u32::MAX.into();
+    }
     let definitions = &mut schema["definitions"];
-    definitions["AgentLimits"]["properties"]["harnesses"]["propertyNames"] = names.clone();
-    let group = &mut definitions["AgentGroupLimit"]["properties"]["harnesses"];
-    group["minItems"] = 1.into();
-    group["items"] = names;
+    let backlog = &mut definitions["DeliveryBacklogLimits"]["properties"];
+    backlog["messages"]["maximum"] = u32::MAX.into();
+    backlog["bytes"]["maximum"] = u64::MAX.into();
+    // Match AgentLimits::validate. Interior spaces are legal, Unicode
+    // controls and leading/trailing Unicode whitespace are not.
+    let label = serde_json::json!({
+        "type":"string", "minLength":1,
+        "not":{"pattern": r"[\u0000-\u001f\u007f-\u009f]|^[ \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]|[ \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$"}
+    });
+    let limits = &mut definitions["AgentLimits"]["properties"];
+    limits["global"]["maximum"] = u32::MAX.into();
+    limits["groups"]["propertyNames"] = label.clone();
+    limits["harnesses"]["additionalProperties"]["maximum"] = u32::MAX.into();
+    limits["harnesses"]["propertyNames"] = names.clone();
+    let group = &mut definitions["AgentGroupLimit"]["properties"];
+    group["limit"]["maximum"] = u32::MAX.into();
+    group["models"]["items"] = label;
+    group["harnesses"]["minItems"] = 1.into();
+    group["harnesses"]["items"] = names;
     schema
 }
 

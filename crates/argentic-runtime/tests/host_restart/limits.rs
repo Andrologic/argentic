@@ -24,6 +24,17 @@ fn published_limits_schema_matches_the_cli_and_constrains_harnesses() {
     assert!(validator.is_valid(&json!({"agents":{"harnesses":{"claude-code":1}}})));
     assert!(!validator.is_valid(&json!({"agents":{"harnesses":{"claude":1}}})));
     assert!(!validator.is_valid(&json!({"agents":{"groups":{"team":{"limit":1,"harnesses":[]}}}})));
+    let group = |name: &str, model: &str| json!({"agents":{"groups":{(name):{"limit":1,"harnesses":["codex"],"models":[model]}}}});
+    assert!(validator.is_valid(&group("Équipe 1", "model A")));
+    for label in ["", " untrimmed", "end\u{2009}", "bad\nname", "\u{0080}"] {
+        assert!(!validator.is_valid(&group(label, "model")));
+        assert!(!validator.is_valid(&group("team", label)));
+    }
+    let too_many = u64::from(u32::MAX) + 1;
+    assert!(validator.is_valid(&json!({"maxActiveRuns":u32::MAX})));
+    assert!(!validator.is_valid(&json!({"maxActiveRuns":too_many})));
+    assert!(!validator.is_valid(&json!({"agents":{"harnesses":{"codex":too_many}}})));
+    assert!(!validator.is_valid(&json!({"deliveryBacklog":{"messages":too_many,"bytes":1}})));
 }
 
 #[tokio::test]
