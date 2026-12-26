@@ -119,6 +119,7 @@ async fn another_run_precedes_the_next_branch_and_stop_withdraws_a_waiter() {
                 active: 1,
                 waiting: 3,
                 uncertain: 0,
+                cooldown_remaining_ms: None,
             }
         );
         assert_eq!(capacity.groups["other"].waiting, 0);

@@ -409,6 +409,11 @@ impl CodexExecutor030 {
                     if params["threadId"] != thread || params["turnId"] != turn {
                         return Err(missing("errorOwner"));
                     }
+                    if params["willRetry"] == true && params["error"].is_object() {
+                        if let Some(context) = steer.as_ref() {
+                            context.retry.report();
+                        }
+                    }
                     native_failure = Some(crate::agsdl_host_diagnostics030::turn_error(
                         &params["error"],
                     ));

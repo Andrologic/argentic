@@ -18,7 +18,8 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
+    time::Duration,
 };
 use tokio::sync::Notify;
 
@@ -77,6 +78,13 @@ struct Resources {
 }
 
 impl Resources {
+    fn groups(&self) -> impl Iterator<Item = &String> {
+        self.scopes.iter().filter_map(|scope| match scope {
+            Scope::Group(name) => Some(name),
+            Scope::Harness(_) => None,
+        })
+    }
+
     fn captured(limits: &AgentLimits, harness: String, model: &str) -> Self {
         let mut scopes = vec![Scope::Harness(harness.clone())];
         for (name, group) in &limits.groups {
@@ -108,6 +116,13 @@ pub(super) struct RunAdmission {
 impl RunAdmission {
     pub(super) fn wake(&self) -> Arc<Notify> {
         self.run.wake.clone()
+    }
+
+    pub(super) fn remaining(&self) -> Option<Duration> {
+        if self.limits.groups.is_empty() {
+            return None;
+        }
+        self.scheduler.lock().remaining(&self.run)
     }
 
     fn binding(&mut self, plan: &str, name: &str) -> Result<Arc<Resources>> {
@@ -193,10 +208,21 @@ impl RunAdmission {
 
     pub(super) fn take(&self, effect: &str) -> Result<AgentPermit> {
         let candidate = self.scheduler.lock().take(&self.run, effect)?;
+        let resources = candidate.resources;
+        let retry = resources
+            .groups()
+            .any(|group| self.limits.groups[group].retry_cooldown_ms.is_some())
+            .then(|| {
+                Arc::new(RetryBinding {
+                    scheduler: self.scheduler.clone(),
+                    resources: resources.clone(),
+                })
+            });
         Ok(AgentPermit {
             scheduler: self.scheduler.clone(),
             run: self.run.clone(),
-            resources: candidate.resources,
+            resources,
+            retry,
             live: false,
         })
     }
@@ -212,16 +238,47 @@ impl Drop for RunAdmission {
     }
 }
 
+struct RetryBinding {
+    scheduler: AgentAdmission,
+    resources: Arc<Resources>,
+}
+
+/// Only an active reservation can signal a retry. The signal has no
+/// provider-controlled parameters, and cannot keep a permit alive.
+#[derive(Clone, Default)]
+pub(crate) struct RetrySignal(Weak<RetryBinding>);
+
+impl RetrySignal {
+    pub(crate) fn enabled(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    pub(crate) fn report(&self) {
+        if let Some(binding) = self.0.upgrade() {
+            binding.scheduler.lock().provider_retry(&binding.resources);
+        }
+    }
+}
+
 /// Before handoff, dropping a reservation simply returns the slot. Thereafter
 /// only a confirmed join releases it, including on supervisor cancellation.
 pub(super) struct AgentPermit {
     scheduler: AgentAdmission,
     run: Arc<Run>,
     resources: Arc<Resources>,
+    retry: Option<Arc<RetryBinding>>,
     live: bool,
 }
 
 impl AgentPermit {
+    pub(super) fn retry_signal(&self) -> RetrySignal {
+        self.retry
+            .as_ref()
+            .map_or_else(RetrySignal::default, |binding| {
+                RetrySignal(Arc::downgrade(binding))
+            })
+    }
+
     pub(super) fn harness(&self) -> &str {
         &self.resources.harness
     }
@@ -237,6 +294,7 @@ impl AgentPermit {
 
 impl Drop for AgentPermit {
     fn drop(&mut self) {
+        self.retry.take();
         self.scheduler
             .lock()
             .retire(&self.run, &self.resources, self.live);

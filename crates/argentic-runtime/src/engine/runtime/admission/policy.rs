@@ -34,6 +34,10 @@ pub struct AgentGroupLimit {
     /// Empty selects all models on the listed harnesses.
     #[serde(default)]
     pub models: BTreeSet<String>,
+    /// Pause new reservations in this group after a correlated transport
+    /// retry reported by a running harness. Disabled when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_cooldown_ms: Option<NonZeroU32>,
 }
 
 impl AgentLimits {
@@ -75,6 +79,9 @@ pub struct AgentCapacityCount {
     pub waiting: u32,
     /// Subset of active without confirmed physical termination.
     pub uncertain: u32,
+    /// Time left before this group's next reservation, if delayed by a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_remaining_ms: Option<NonZeroU32>,
 }
 
 /// Process-local, point-in-time agent demand and occupancy. Overlapping group

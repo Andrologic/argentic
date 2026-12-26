@@ -110,6 +110,7 @@ pub(crate) type SteerDeliveryPort030 = Arc<
 /// finish_agent_work030 obtains that fact from the native ownership registry.
 #[derive(Clone)]
 pub struct WorkEventSink030 {
+    pub(crate) retry: super::admission::RetrySignal,
     attempt: FlowWorkAttempt030,
     emitter: EventEmitter030,
     sequence: Arc<AtomicU64>,
@@ -301,6 +302,7 @@ pub(crate) async fn start_agent_work030(
     owner: &EngineOwner,
     effect: &FlowEffect030,
     capacity: &flow::DispatchCapacity030,
+    retry: super::admission::RetrySignal,
     executor_for: impl FnOnce(&PreparedEffectiveAgentWork030) -> Result<Arc<dyn AgentExecutor030>>,
     emitter: EventEmitter030,
     cancel: CancellationToken,
@@ -349,6 +351,7 @@ pub(crate) async fn start_agent_work030(
         .handoff_agent(tasks, policy, |attempt| {
             started = Some(attempt.clone());
             let events = WorkEventSink030 {
+                retry,
                 attempt: attempt.clone(),
                 emitter,
                 sequence: Arc::new(AtomicU64::new(0)),
@@ -568,6 +571,7 @@ mod tests {
     async fn diagnostic_work_event_submission_and_check_keep_their_original_errors() {
         for kind in ["visibleText", "submit", "check"] {
             let sink = WorkEventSink030 {
+                retry: Default::default(),
                 attempt: FlowWorkAttempt030::registry_fixture030("diagnostic-work"),
                 sequence: Default::default(),
                 serial: Default::default(),

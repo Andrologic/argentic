@@ -39,6 +39,16 @@
           },
           "type": "array",
           "uniqueItems": true
+        },
+        "retryCooldownMs": {
+          "description": "Pause new reservations in this group after a correlated transport retry reported by a running harness. Disabled when absent.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

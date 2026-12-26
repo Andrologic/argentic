@@ -607,6 +607,44 @@ async fn cli_error_routes_do_not_silently_replace_a_shared_conversation() {
 }
 
 #[tokio::test]
+async fn cli_backoff_requires_a_retry_for_the_admitted_session() {
+    for (kind, task, verdict, delayed) in [
+        (ClaudeCode, "Transient retry", "succeeded", true),
+        (OpenCode, "Transient retry", "succeeded", true),
+        (ClaudeCode, "Foreign retry", "failed", false),
+        (OpenCode, "Foreign retry", "failed", false),
+        (ClaudeCode, "Say api_retry 429", "succeeded", false),
+    ] {
+        let mut doc = workflow(kind);
+        doc["flow"]["steps"]["read"]["prompt"] = task.into();
+        let f = Fixture::new(&doc.to_string());
+        let host = f
+            .open()
+            .await
+            .unwrap()
+            .with_agent_limits(retry_limits())
+            .unwrap()
+            .with_cli(kind, peer(&f, kind))
+            .unwrap();
+        let run = start_cli(&host, &[kind]).await;
+        let state = finish(&host, &run).await;
+        assert_eq!(state["verdict"], verdict, "{kind:?} {task}");
+        let capacity = host.agent_capacity();
+        let team = capacity.groups["team"];
+        assert_eq!(team.active, 0);
+        assert_eq!(
+            team.cooldown_remaining_ms.is_some(),
+            delayed,
+            "{kind:?} {task}"
+        );
+        if let Some(ms) = team.cooldown_remaining_ms {
+            assert!(ms.get() <= 60_000);
+        }
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn opencode_retry_preserves_session_and_discards_abandoned_output() {
     let mut doc = workflow(OpenCode);
     doc["flow"]["steps"]["read"]["prompt"] = json!("Transient retry");

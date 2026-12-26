@@ -228,6 +228,7 @@ impl CodexExecutor030 {
             let owned = owner
                 .own_process(process)
                 .map_err(|_| failure("STOP_PENDING", "engine", "Cannot attach Codex process"))?;
+            let retry = events.retry.clone();
             let sink: AdapterSink030 = Arc::new(move |body, cancel| {
                 let events = events.clone();
                 Box::pin(async move { events.emit(body, &cancel).await })
@@ -246,6 +247,7 @@ impl CodexExecutor030 {
                 &sink,
                 equipment.turn_cancel(),
                 Some(SteerContext030 {
+                    retry,
                     operator: Some(work.operator),
                     inbox: work.steer,
                     tasks: work.tasks,

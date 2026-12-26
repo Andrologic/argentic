@@ -23,7 +23,8 @@ modèle `local/large` sur OpenCode.
     "groups": {
       "equipe": {
         "limit": 2,
-        "harnesses": ["claude-code", "opencode"]
+        "harnesses": ["claude-code", "opencode"],
+        "retryCooldownMs": 1500
       },
       "calcul-local": {
         "limit": 1,
@@ -55,6 +56,34 @@ Choisissez un libellé public comme `equipe`. N’y placez jamais d’adresse
 de compte, de clé ni de jeton. L’hôte ne consulte aucun fournisseur pour
 déduire les comptes partagés. Deux processus qui utilisent le même compte
 disposent de files indépendantes.
+
+## Ralentir les départs après un nouvel essai
+
+Le délai facultatif `retryCooldownMs` s’applique aux nouvelles réservations
+du groupe. Dans cet exemple, si OpenCode signale une nouvelle tentative,
+les prochains agents de l’équipe, y compris ceux de Claude Code, attendent
+au moins 1,5 seconde à partir de ce signal. Le travail déjà réservé continue.
+La temporisation ne consomme aucune place. Les groupes indépendants, les
+décisions humaines et les arrêts restent disponibles.
+
+Chaque signal renouvelle le délai. Si plusieurs groupes couvrent le même
+agent, il attend la fin de tous les délais applicables. Le superviseur
+réexamine automatiquement la file à l’échéance. Un client peut donc se
+déconnecter. Le délai utilise l’horloge monotone du processus et disparaît
+au redémarrage. Pour le désactiver, omettez la propriété. Les valeurs
+admises vont de 1 à 4 294 967 295 millisecondes.
+
+| Harnais | Signal retenu pour le travail en cours |
+|---|---|
+| Argentic | Le transport HTTP du modèle principal entre en attente avant de réessayer. Les ajustements d’options incompatibles et le modèle de revue séparé sont exclus. |
+| Codex | Une erreur du fil et du tour actifs porte `willRetry: true`. |
+| Claude Code | La session initialisée signale une nouvelle tentative par `system/api_retry`. |
+| OpenCode | La session et l’étape actives correspondent à l’événement `retry`. |
+
+Ce signal peut indiquer une surcharge ou une interruption de transport.
+Il ne prouve pas l’épuisement d’un quota. L’hôte applique uniquement le
+délai choisi par l’opérateur. Il ne déduit rien des messages du modèle
+et il ne lance aucun appel de remplacement.
 
 ## Comprendre l’ordre de passage
 
@@ -109,6 +138,7 @@ disparaît du rapport.
 | `active` | Places réservées, y compris pendant la préparation, le travail physique et le nettoyage. |
 | `waiting` | Départs d’agents en attente observés au dernier passage de leur superviseur. |
 | `uncertain` | Part de `active` dont l’arrêt physique reste incertain. |
+| `cooldownRemainingMs` | Délai restant, arrondi à la milliseconde supérieure. Présent uniquement pour un groupe temporairement retardé. |
 
 Quand `capacity.shutdownStarted` vaut `true`, l’hôte refuse tout nouveau
 démarrage. Les champs `availableStartSlots` et `availableRunSlots` valent

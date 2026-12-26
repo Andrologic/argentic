@@ -1429,10 +1429,20 @@ captured plan. Each reservation occupies all matching groups. Use public
 labels for groups. The [scheduling guide](../../docs/scheduling.md)
 explains queue order, overlap and uncertain termination.
 
+A group may set `retryCooldownMs` to a positive integer in milliseconds.
+Each correlated retry reported by a matching harness defers new reservations
+for this group until that interval has elapsed. The host chooses the delay
+from its configuration. Existing grants and running work continue. A queued
+agent must clear every matching delay and capacity constraint. Supervisors
+wake automatically. These timers are local to the process and disabled by
+default. See [retry signals](../../docs/scheduling.md#ralentir-les-départs-après-un-nouvel-essai)
+for each harness.
+
 `capacity` returns `shutdownStarted`, the available Start and run slots
 (null if unbounded), the per-run ceiling and `agents` counters. Once
 shutdown starts both available slot counts are zero, even on an
-unbounded host. Occupancy still reflects cleanup in progress.
+unbounded host. Occupancy still reflects cleanup in progress. Delayed groups
+also report `cooldownRemainingMs` rounded up to the next millisecond.
 The results can change immediately.
 No provider request is made. Read `runs` and `inspect` for durable state.
 Limits belong to the host. A client cannot raise them or enable a harness.

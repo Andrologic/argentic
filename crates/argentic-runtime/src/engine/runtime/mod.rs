@@ -496,6 +496,7 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 self.owner,
                 &effect,
                 &self.capacity,
+                permit.retry_signal(),
                 |prepared| {
                     if prepared.harness() != permit.harness() {
                         return Err(failure(
@@ -1141,6 +1142,7 @@ pub(crate) async fn supervise_with_steer_port030(
         let deadline = deadline
             .into_iter()
             .chain(flow::wait::remaining(host.flow030(), &view.state))
+            .chain(driver.admission.remaining())
             .min();
         tokio::select! {
             // Only a full batch needs an immediate continuation. Poll joins

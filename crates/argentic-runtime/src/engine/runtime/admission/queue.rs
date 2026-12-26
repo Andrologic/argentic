@@ -4,9 +4,12 @@
 use super::{AgentCapacity, AgentCapacityCount, AgentLimits, Candidate, Resources, Run, Scope};
 use crate::persistence::{failure, Result};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
     sync::{Arc, Weak},
+    time::Duration,
 };
+use tokio::time::Instant;
 
 struct Turn {
     run: Arc<Run>,
@@ -31,6 +34,7 @@ pub(super) struct Queue {
     limits: Arc<AgentLimits>,
     frozen: bool,
     usage: AgentCapacity,
+    cooldowns: BTreeMap<String, Instant>,
     turns: Vec<Turn>,
     last: Weak<Run>,
     next_rank: u64,
@@ -58,6 +62,17 @@ impl Queue {
 
     pub(super) fn snapshot(&self) -> AgentCapacity {
         let mut report = self.usage.clone();
+        let now = Instant::now();
+        for (group, until) in &self.cooldowns {
+            let nanos = until.saturating_duration_since(now).as_nanos();
+            // A deadline is always within the configured u32 milliseconds.
+            let ms = nanos.div_ceil(1_000_000) as u32;
+            report
+                .groups
+                .get_mut(group)
+                .expect("configured group")
+                .cooldown_remaining_ms = NonZeroU32::new(ms);
+        }
         for turn in &self.turns {
             for request in &turn.requests {
                 if turn
@@ -72,6 +87,64 @@ impl Queue {
             }
         }
         report
+    }
+
+    pub(super) fn provider_retry(&mut self, resources: &Resources) {
+        let now = Instant::now();
+        let mut entered = BTreeSet::new();
+        for group in resources.groups() {
+            if let Some(ms) = self.limits.groups[group].retry_cooldown_ms {
+                let until = now + Duration::from_millis(ms.get().into());
+                if self
+                    .cooldowns
+                    .insert(group.clone(), until)
+                    .is_none_or(|old| old <= now)
+                {
+                    entered.insert(group);
+                }
+            }
+        }
+        // Extending a deadline only moves it later. The previous timer
+        // will recheck it without waking every waiter on each retry.
+        if entered.is_empty() {
+            return;
+        }
+        // A waiter may have been blocked on capacity alone and therefore
+        // have no timer armed. An existing grant is never revoked.
+        for turn in &self.turns {
+            if turn.grant.is_none()
+                && turn.requests[..turn.prefix_len]
+                    .iter()
+                    .any(|r| r.resources.groups().any(|name| entered.contains(name)))
+            {
+                turn.run.wake.notify_one();
+            }
+        }
+        // A delayed job no longer protects free places in unrelated pools.
+        self.allocate(None);
+    }
+
+    pub(super) fn remaining(&self, run: &Arc<Run>) -> Option<Duration> {
+        if self.cooldowns.is_empty() {
+            return None;
+        }
+        let turn = &self.turns[self.position(run)?];
+        if turn.grant.is_some() {
+            return None;
+        }
+        // Each candidate must wait for all its groups. Reinspect at the
+        // earliest such opportunity. A deadline reached between inspection
+        // and arming the timer must still cause a wake.
+        turn.requests[..turn.prefix_len]
+            .iter()
+            .filter_map(|r| {
+                r.resources
+                    .groups()
+                    .filter_map(|name| self.cooldowns.get(name))
+                    .max()
+            })
+            .min()
+            .map(|until| until.saturating_duration_since(Instant::now()))
     }
 
     fn position(&self, run: &Arc<Run>) -> Option<usize> {
@@ -187,6 +260,10 @@ impl Queue {
     }
 
     fn allocate(&mut self, caller: Option<usize>) {
+        if !self.cooldowns.is_empty() {
+            let now = Instant::now();
+            self.cooldowns.retain(|_, until| *until > now);
+        }
         if self.usage.global.full() {
             return;
         }
@@ -232,7 +309,12 @@ impl Queue {
             }
             for i in range {
                 let request = &turn.requests[i];
-                if !hold && self.usage.available(&request.resources, &priority) {
+                let delayed = !self.cooldowns.is_empty()
+                    && request
+                        .resources
+                        .groups()
+                        .any(|name| self.cooldowns.contains_key(name));
+                if !hold && !delayed && self.usage.available(&request.resources, &priority) {
                     self.usage
                         .adjust(&turn.run, &request.resources, |c| c.active += 1);
                     turn.skipped.truncate(i);
@@ -251,6 +333,9 @@ impl Queue {
                         rank: turn.rank,
                         contended: BTreeSet::new(),
                     });
+                }
+                if delayed {
+                    continue;
                 }
                 turn.skipped[i].protect_contended_slot(
                     &request.resources,

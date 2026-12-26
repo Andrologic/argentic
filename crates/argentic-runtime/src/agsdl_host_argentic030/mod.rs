@@ -649,7 +649,14 @@ impl Executor {
         let model: ModelName = agent_model_name
             .parse()
             .map_err(|_| config::invalid_model("model"))?;
-        let (provider, api_key) = self.config.provider(&model, self.http.clone())?;
+        // Keep backoff local to this work's frozen main model. Other work
+        // (including an override for the reviewer) shares only the pool.
+        let mut http = self.http.clone();
+        if events.retry.enabled() {
+            let retry = events.retry.clone();
+            http = http.with_retry_observer(move || retry.report());
+        }
+        let (provider, api_key) = self.config.provider(&model, http)?;
         let provider_credential = session::credential::ProviderCredential {
             root: self.host.root(),
             value: api_key.as_deref(),

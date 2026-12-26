@@ -28,6 +28,46 @@ fn requests(trace: &Path, method: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn codex_only_delays_matching_admissions_for_a_correlated_retry() {
+    for mode in ["current", "foreign", "terminal"] {
+        let doc = json!({"contract":"agsdl-0.3.0","id":"retry","agents":{
+            "worker":{"harness":"codex","permissions":"read-only"}},
+            "flow":{"entry":"work","steps":{"work":{"type":"agent","agent":"worker"}}}});
+        let mut f = Fixture::with_document(doc).await;
+        f.config = f
+            .config
+            .with_agent_limits(
+                serde_json::from_value(json!({"groups":{
+                    "team":{"limit":1,"harnesses":["codex"],"retryCooldownMs":60000}
+                }}))
+                .unwrap(),
+            )
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let trace = temp.path().join("trace.jsonl");
+        let mut result = envelope(json!({"results":{}}));
+        result["_retry"] = json!(mode);
+        std::fs::write(
+            trace.with_extension("jsonl.script"),
+            serde_json::to_vec(&vec![result]).unwrap(),
+        )
+        .unwrap();
+        let view = run(&f, Arc::new(executor(&f, &trace, None))).await;
+        assert_eq!(
+            view.state.verdict.as_deref(),
+            Some(if mode == "foreign" {
+                "failed"
+            } else {
+                "succeeded"
+            })
+        );
+        let group = f.config.agent_capacity().groups["team"];
+        assert_eq!(group.active, 0);
+        assert_eq!(group.cooldown_remaining_ms.is_some(), mode == "current");
+    }
+}
+
+#[tokio::test]
 async fn automatic_plan_uses_the_native_event_for_each_admitted_work() {
     for native_plan in ["current", "missing", "foreign"] {
         let document = json!({"contract":"agsdl-0.3.0","id":"automatic-plan","agents":{

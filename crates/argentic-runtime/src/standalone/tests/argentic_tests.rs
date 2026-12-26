@@ -28,6 +28,13 @@ fn opt_in() -> BTreeSet<String> {
     BTreeSet::from(["argentic".into()])
 }
 
+fn retry_limits() -> crate::host::AgentLimits {
+    serde_json::from_value(json!({"groups":{"team":{
+        "limit":2,"harnesses":["argentic","claude-code","opencode"],"retryCooldownMs":60000
+    }}}))
+    .unwrap()
+}
+
 async fn open(f: &Fixture, memory: bool) -> Host {
     let mut host = f.open().await.unwrap();
     if memory {
@@ -3081,11 +3088,83 @@ async fn check_compaction_request_budget(limit: bool) {
 }
 
 #[tokio::test]
+async fn transport_backoff_defers_the_next_run_and_still_allows_stop() {
+    for stop in [false, true] {
+        let mut server = Server::start().await;
+        let fixture = Fixture::new(&document().to_string());
+        let delay = if stop { 60_000_u32 } else { 1_500 };
+        let mut limits = retry_limits();
+        let group = limits.groups.get_mut("team").unwrap();
+        group.limit = NonZeroU32::MIN;
+        group.retry_cooldown_ms = NonZeroU32::new(delay);
+        let host = open(&fixture, true)
+            .await
+            .with_agent_limits(limits)
+            .unwrap()
+            .with_argentic(server.config(None))
+            .unwrap();
+        let active = start(&host).await;
+        let first = server.next().await;
+        let next = host
+            .start_with_harnesses(
+                "next".into(),
+                Some(EngineEntry {
+                    delivery_id: "next".into(),
+                    message_json: "{}".into(),
+                }),
+                &opt_in(),
+            )
+            .await
+            .unwrap();
+        until(async || host.agent_capacity().global.waiting == 1).await;
+        let began = tokio::time::Instant::now();
+        first.throttle(0, Body::from("retry"));
+        let submit = |request: Request| {
+            request.tool(
+                "agsdl_submit_result",
+                json!({"results":{"report":{"body":"done"}}}),
+            )
+        };
+        submit(server.next().await);
+        completed(&finish(&host, &active).await);
+        if stop {
+            let capacity = host.agent_capacity();
+            assert_eq!(capacity.global.waiting, 1);
+            assert_eq!(capacity.global.active, 0);
+            host.stop(EngineStopRequest {
+                request_id: "cancel-pending".into(),
+                system_start_id: next.receipt.identity.system_start_id.clone(),
+                activation_id: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(finish(&host, &next).await["verdict"], "cancelled");
+            assert!(!server.has_pending_request());
+            assert!(host.agent_capacity().groups["team"]
+                .cooldown_remaining_ms
+                .is_some());
+        } else {
+            let request = server.next_for("automatic wake after retry backoff").await;
+            assert!(began.elapsed() >= Duration::from_millis(delay.into()));
+            submit(request);
+            completed(&finish(&host, &next).await);
+            assert!(host.agent_capacity().groups["team"]
+                .cooldown_remaining_ms
+                .is_none());
+        }
+        assert!(host.agent_capacity().runs.is_empty());
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn h14_argentic_journals_retry_fallback_usage_and_finish() {
     let mut server = Server::start().await;
     let f = Fixture::new(&document().to_string());
     let host = open(&f, false)
         .await
+        .with_agent_limits(retry_limits())
+        .unwrap()
         .with_argentic(server.config(None))
         .unwrap();
     let run = start(&host).await;
@@ -3142,6 +3221,10 @@ async fn h14_argentic_journals_retry_fallback_usage_and_finish() {
     assert_eq!(first["wireAttempts"], 2);
     assert_eq!(first["retries"], 1);
     assert_eq!(first["effortFallback"], true);
+    // Both fallbacks adapt unsupported request options, without backoff.
+    assert!(host.agent_capacity().groups["team"]
+        .cooldown_remaining_ms
+        .is_none());
     let second = &rows[1]["usage"];
     assert_eq!(second["outputCapRecovery"], true);
     assert_eq!(second["turnRetries"], 1);
@@ -3455,7 +3538,12 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
             }
         };
         let fixture = Fixture::new(&doc.to_string());
-        let host = open(&fixture, false).await.with_argentic(config).unwrap();
+        let host = open(&fixture, false)
+            .await
+            .with_agent_limits(retry_limits())
+            .unwrap()
+            .with_argentic(config)
+            .unwrap();
         let run = start(&host).await;
         let first = server.next().await;
         let mut bytes = vec![serde_json::to_vec(&first.body).unwrap().len()];
@@ -3482,6 +3570,10 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
                 );
                 let retry = server.next().await;
                 assert!(started.elapsed() >= Duration::from_secs(1));
+                // Backoff is already visible while the stream is still open.
+                let capacity = host.agent_capacity();
+                assert!(capacity.groups["team"].cooldown_remaining_ms.is_some());
+                assert_eq!(capacity.global.active, 1);
                 assert_eq!(retry.body, expected, "the retry must keep the same context");
                 bytes.push(serde_json::to_vec(&retry.body).unwrap().len());
                 send_tool(

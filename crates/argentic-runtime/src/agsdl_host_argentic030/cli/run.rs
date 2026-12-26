@@ -323,6 +323,7 @@ impl Executor {
                 }
                 let launch = Launch {
                     kind: self.adapter.kind,
+                    retry: &events.retry,
                     executable: &binary.path,
                     model: required(frozen, "modelName")?,
                     effort: frozen["modelEffort"].as_str(),

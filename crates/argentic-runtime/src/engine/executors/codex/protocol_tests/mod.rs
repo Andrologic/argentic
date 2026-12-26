@@ -206,6 +206,9 @@ for line in sys.stdin:
    result={'turn':{'id':'turn'+str(count)}}
    print(json.dumps({'id':i,'result':result}),flush=True)
    if envelope is None: continue
+   if '_retry' in envelope:
+    retry=envelope.pop('_retry')
+    print(json.dumps({'method':'error','params':{'threadId':thread,'turnId':'other' if retry=='foreign' else result['turn']['id'],'willRetry':retry!='terminal','error':{'message':'fixture'}}}),flush=True)
    if '_mcp' in envelope:
     import http.client, urllib.request
     servers=settings.get('mcp_servers', {})
@@ -643,6 +646,7 @@ async fn fake_session(mode: &str, read_only: bool) -> (HostResult<()>, Vec<Value
             }));
         }
         approval_context = Some(SteerContext030 {
+            retry: Default::default(),
             operator: None,
             inbox,
             tasks,

@@ -283,6 +283,15 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "cooldownRemainingMs": {
+          "description": "Time left before this group's next reservation, if delayed by a retry.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1.0
+        },
         "limit": {
           "description": "Configured ceiling, if any. For runs this includes calls and approvals, which can also occupy a slot in the existing per-run work limit.",
           "type": [

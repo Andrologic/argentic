@@ -89,7 +89,13 @@ else:
     assert [rule["action"] for rule in agent["permissions"][1:]] == ["argentic_" + n for n in names]
     emit(type="step_start", sessionID=session, part=dict(sessionID=session, messageID="m1"))
 
-if "Transient retry" in data or "Foreign retry" in data:
+if claude and "Transient retry" in data:
+    emit(type="system", subtype="api_retry", session_id=session, attempt=1,
+         error="rate_limit", error_status=429, max_retries=10, retry_delay_ms=7)
+elif claude and "Foreign retry" in data:
+    emit(type="system", subtype="api_retry", session_id="foreign", attempt=1,
+         error="rate_limit", error_status=429, max_retries=10, retry_delay_ms=7)
+elif "Transient retry" in data or "Foreign retry" in data:
     emit(type="text", sessionID=session,
          part=dict(sessionID=session, messageID="m1", text="Abandoned prefix"))
     emit(type="retry", sessionID=session, messageID="m2" if "Foreign retry" in data else "m1",

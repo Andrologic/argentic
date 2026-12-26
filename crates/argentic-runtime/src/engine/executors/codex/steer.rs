@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 pub(super) struct SteerContext030 {
+    pub(super) retry: crate::engine::runtime::admission::RetrySignal,
     pub(super) operator: Option<crate::agsdl_host_flow030::operator030::AgentOperator030>,
     pub(super) inbox: crate::agsdl_host_steer030::SteerInbox030,
     pub(super) tasks: crate::tasks::StreamTasks,

@@ -33,6 +33,7 @@ fn limits_are_strict_and_freeze_across_clones() {
         json!({"harnesses":{"codex":0}}),
         json!({"group":{}}),
         json!({"groups":{"x":{"limit":0,"harnesses":["codex"]}}}),
+        json!({"groups":{"x":{"limit":1,"harnesses":["codex"],"retryCooldownMs":0}}}),
         json!({"groups":{"x":{"limit":2,"harnesses":["codex"],"model":"wrong-key"}}}),
     ] {
         assert!(serde_json::from_value::<AgentLimits>(value).is_err());
@@ -51,6 +52,130 @@ fn limits_are_strict_and_freeze_across_clones() {
     let other = queue.clone();
     let _run = queue.attach("first", None);
     assert!(other.configure(AgentLimits::default()).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_delays_only_new_matching_grants_until_all_their_groups_are_ready() {
+    use tokio::time::{advance, Duration};
+    let ms = Duration::from_millis;
+    let queue = scheduler(json!({"groups":{
+        "short":{"limit":3,"harnesses":["a","both"],"retryCooldownMs":50},
+        "long":{"limit":3,"harnesses":["b","both"],"retryCooldownMs":100},
+        "unrelated":{"limit":3,"harnesses":["both"],"models":["another"],"retryCooldownMs":200},
+        "off":{"limit":4,"harnesses":["both","side"]}
+    }}));
+    let active = queue.attach("active", None);
+    let granted = queue.attach("granted", None);
+    let next = queue.attach("next", None);
+    let both = [("one", "both")];
+    assert!(active.request(&both, 1).is_some());
+    let permit = active.take("one").unwrap();
+    assert!(granted.request(&both, 1).is_some());
+    let signal = permit.retry_signal();
+    signal.report();
+    let groups = queue.snapshot().groups;
+    assert_eq!(groups["short"].cooldown_remaining_ms.unwrap().get(), 50);
+    assert_eq!(groups["long"].cooldown_remaining_ms.unwrap().get(), 100);
+    assert!(groups["unrelated"].cooldown_remaining_ms.is_none());
+    assert!(groups["off"].cooldown_remaining_ms.is_none());
+    assert_eq!(queue.snapshot().global.active, 2);
+    drop(granted.take("one").unwrap());
+    assert!(next.request(&both, 1).is_none());
+    assert_eq!(next.remaining(), Some(ms(100)));
+    let alternatives = [both[0], ("two", "a"), ("three", "side")];
+    assert_eq!(next.request(&alternatives, 3).as_deref(), Some("three"));
+    let side = next.take("three").unwrap();
+    assert!(!side.retry_signal().enabled());
+    assert!(next.request(&alternatives[..2], 0).is_none());
+    assert_eq!(next.remaining(), None);
+    drop(side);
+    assert!(next.request(&alternatives[..2], 2).is_none());
+    assert_eq!(next.remaining(), Some(ms(50)));
+    advance(ms(20)).await;
+    signal.report(); // An active attempt can extend the deadline.
+    drop(permit);
+    assert_eq!(queue.snapshot().global.active, 0);
+    assert_eq!(next.remaining(), Some(ms(50)));
+    advance(ms(49)).await;
+    signal.report(); // A detached event sink cannot extend it.
+    assert_eq!(next.remaining(), Some(ms(1)));
+    assert!(next.request(&alternatives[..2], 2).is_none());
+    advance(ms(1)).await;
+    assert_eq!(next.remaining(), Some(Duration::ZERO));
+    assert_eq!(next.request(&alternatives[..2], 2).as_deref(), Some("two"));
+    drop(next.take("two").unwrap());
+    assert!(next.request(&both, 1).is_none());
+    assert_eq!(next.remaining(), Some(ms(50)));
+    advance(ms(51)).await;
+    assert!(queue.snapshot().groups["long"]
+        .cooldown_remaining_ms
+        .is_none());
+    assert!(next.request(&both, 1).is_some());
+    drop(next.take("one").unwrap());
+    assert!(queue.snapshot().runs.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_do_not_reinspect_unrelated_or_already_delayed_turns() {
+    use futures::FutureExt;
+    let queue = scheduler(json!({"groups":{
+        "first":{"limit":1,"harnesses":["a"],"retryCooldownMs":60000},
+        "second":{"limit":1,"harnesses":["b"],"retryCooldownMs":500}
+    }}));
+    let a = queue.attach("a", None);
+    let b = queue.attach("b", None);
+    let queued = queue.attach("queued", None);
+    let request = [("one", "a")];
+    assert!(a.request(&request, 1).is_some());
+    assert!(b.request(&[("two", "b")], 1).is_some());
+    let (a, b) = (a.take("one").unwrap(), b.take("two").unwrap());
+    assert!(queued.request(&request, 1).is_none());
+    let wake = queued.wake();
+    a.retry_signal().report();
+    assert!(wake.notified().now_or_never().is_some());
+    for _ in 0..50 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        b.retry_signal().report();
+        a.retry_signal().report();
+        assert!(wake.notified().now_or_never().is_none());
+    }
+    assert_eq!(queued.remaining(), Some(Duration::from_secs(60)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_wakes_a_capacity_waiter_without_holding_unrelated_scopes() {
+    use tokio::time::{advance, Duration};
+    let queue = scheduler(json!({"groups":{
+        "left":{"limit":1,"harnesses":["a","both"],"retryCooldownMs":75},
+        "right":{"limit":1,"harnesses":["b","both"]}
+    }}));
+    let a = queue.attach("a", None);
+    let b = queue.attach("b", None);
+    let both = queue.attach("both", None);
+    let side = queue.attach("side", None);
+    let one = |r: &RunAdmission, name: &str| r.request(&[(name, name)], 1);
+    assert!(one(&a, "a").is_some());
+    let left = a.take("a").unwrap();
+    assert!(one(&b, "b").is_some());
+    let right = b.take("b").unwrap();
+    assert!(one(&both, "both").is_none());
+    assert_eq!(both.remaining(), None);
+    drop(right);
+    assert!(one(&side, "b").is_none()); // Protected for the older job.
+    left.retry_signal().report();
+    tokio::time::timeout(Duration::from_millis(1), both.wake().notified())
+        .await
+        .unwrap();
+    assert!(one(&side, "b").is_some());
+    drop(side.take("b").unwrap());
+    drop(left);
+    assert_eq!(both.remaining(), Some(Duration::from_millis(75)));
+    assert_eq!(queue.snapshot().global.waiting, 1);
+    advance(Duration::from_millis(75)).await;
+    assert!(one(&side, "b").is_none()); // Original priority is retained.
+    drop(both.take("both").unwrap());
+    drop(side.take("b").unwrap());
+    assert!(queue.snapshot().runs.is_empty());
 }
 
 #[tokio::test]

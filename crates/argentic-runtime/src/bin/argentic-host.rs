@@ -193,6 +193,7 @@ fn limits_schema() -> serde_json::Value {
     limits["harnesses"]["propertyNames"] = names.clone();
     let group = &mut definitions["AgentGroupLimit"]["properties"];
     group["limit"]["maximum"] = u32::MAX.into();
+    group["retryCooldownMs"]["maximum"] = u32::MAX.into();
     group["models"]["items"] = label;
     group["harnesses"]["minItems"] = 1.into();
     group["harnesses"]["items"] = names;

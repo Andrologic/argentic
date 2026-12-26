@@ -31,6 +31,18 @@ fn published_limits_schema_matches_the_cli_and_constrains_harnesses() {
         assert!(!validator.is_valid(&group("team", label)));
     }
     let too_many = u64::from(u32::MAX) + 1;
+    let mut delayed = group("team", "test");
+    for (duration, valid) in [
+        (json!(1), true),
+        (json!(u32::MAX), true),
+        (json!(0), false),
+        (json!(too_many), false),
+        (json!(0.5), false),
+        (json!("5"), false),
+    ] {
+        delayed["agents"]["groups"]["team"]["retryCooldownMs"] = duration;
+        assert_eq!(validator.is_valid(&delayed), valid, "{delayed}");
+    }
     assert!(validator.is_valid(&json!({"maxActiveRuns":u32::MAX})));
     assert!(!validator.is_valid(&json!({"maxActiveRuns":too_many})));
     assert!(!validator.is_valid(&json!({"agents":{"harnesses":{"codex":too_many}}})));

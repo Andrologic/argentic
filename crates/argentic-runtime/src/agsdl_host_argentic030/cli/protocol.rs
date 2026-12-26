@@ -35,6 +35,7 @@ impl Session {
 
 pub(super) struct Launch<'a> {
     pub kind: CliHarness030,
+    pub retry: &'a crate::engine::runtime::admission::RetrySignal,
     pub executable: &'a Path,
     pub model: &'a str,
     pub effort: Option<&'a str>,
@@ -265,6 +266,19 @@ impl Output {
                         }
                         self.initialized = true;
                     }
+                    "system" if self.initialized && frame["subtype"] == "api_retry" => {
+                        // Only the correlated CLI event can affect admission.
+                        // The host chooses the delay, independently of this payload.
+                        if let (Some(attempt), Some(max), Some(_)) = (
+                            frame["attempt"].as_u64(),
+                            frame["max_retries"].as_u64(),
+                            frame["retry_delay_ms"].as_u64(),
+                        ) {
+                            if (1..=max).contains(&attempt) {
+                                launch.retry.report();
+                            }
+                        }
+                    }
                     "assistant" => usage.claude_message(&frame["message"]),
                     "result" => {
                         if !self.initialized {
@@ -312,6 +326,7 @@ impl Output {
                     }
                     self.text.clear();
                     usage.missed_attempt();
+                    launch.retry.report();
                     return Ok(());
                 }
                 let part = &frame["part"];
