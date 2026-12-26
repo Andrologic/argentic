@@ -29,13 +29,21 @@ fn now_ms() -> u64 {
 }
 
 async fn waiting(process: &mut Process, scope: &Value) -> (Value, u64) {
-    timeout(Duration::from_secs(8), async {
+    // Reaching the first wait can involve several process launches and
+    // durable commits. This bound is independent of the authored deadline.
+    let mut phases = Vec::new();
+    timeout(mock_chat::WAIT_FOR, async {
         loop {
             let page = process.result(json!({"op":"inspect","query":scope})).await;
             assert!(page["verdict"].is_null(), "{page}");
+            phases.clear();
             for item in page["items"].as_array().unwrap() {
+                if item["kind"] != "activation" {
+                    continue;
+                }
                 let active = &item["value"];
-                if item["kind"] == "activation" && active["phase"] == "waiting" {
+                phases.push((active["step"].clone(), active["phase"].clone()));
+                if active["phase"] == "waiting" {
                     assert_eq!(active["physical"], false);
                     let deadline = active["waitDeadlineMs"].as_str().unwrap().parse().unwrap();
                     return (page["scope"].clone(), deadline);
@@ -45,7 +53,7 @@ async fn waiting(process: &mut Process, scope: &Value) -> (Value, u64) {
         }
     })
     .await
-    .unwrap()
+    .unwrap_or_else(|_| panic!("wait was never observed, last activation phases {phases:?}"))
 }
 
 async fn begin_delay(process: &mut Process) -> (Value, Value, Value, u64) {
