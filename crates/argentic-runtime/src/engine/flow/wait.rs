@@ -89,6 +89,29 @@ pub(crate) async fn wake_due(
     }
 }
 
+/// Both Wake and ResumeRun must have emitted this specific preparation
+/// in the same revision as the accepted event and its receipt.
+fn prepare_receipt(
+    row: &sqlx::sqlite::SqliteRow,
+    reference: &super::PrepareRef030,
+    producer: &super::Producer030,
+) -> flow_store030::StoreResult<Option<(serde_json::Value, super::FlowReceipt030)>> {
+    let effect: super::FlowEffect030 = serde_json::from_str(row.try_get("effect_json")?)?;
+    let receipt: super::FlowReceipt030 = serde_json::from_str(row.try_get("receipt_json")?)?;
+    let event = argentic_core::durable_json::value(row.try_get("event_json")?)?;
+    let valid = event["identity"] == serde_json::to_value(&reference.identity)?
+        && event["eventId"] == receipt.event_id
+        && receipt.event_id == row.try_get::<&str, _>("event_id")?
+        && receipt.effect_ids.contains(&effect.id)
+        && effect.id == row.try_get::<&str, _>("effect_id")?
+        && receipt.revision == effect.revision
+        && reference.revision == effect.revision
+        && effect.identity == reference.identity
+        && matches!(effect.kind, super::FlowEffectKind030::PrepareRoute {reference: r, producer: p}
+                    if r == *reference && p == *producer);
+    Ok(valid.then_some((event, receipt)))
+}
+
 /// Only the exact pure continuation emitted by an accepted Wake may
 /// outlive its writer. An unrelated pending effect is never a retry token.
 pub(crate) async fn emitted_by_wake(
@@ -97,8 +120,8 @@ pub(crate) async fn emitted_by_wake(
     producer: &super::Producer030,
 ) -> flow_store030::StoreResult<bool> {
     let id = &reference.identity;
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT o.effect_json, e.event_id, e.event_json, e.receipt_json
+    let rows = sqlx::query(
+        "SELECT o.effect_id, o.effect_json, e.event_id, e.event_json, e.receipt_json
          FROM engine_flow030_outbox o JOIN engine_flow030_events e USING(system_id,invocation_id,event_id)
          WHERE o.system_id=? AND o.invocation_id=? AND e.receipt_json IS NOT NULL
            AND e.event_id LIKE 'wake:%' AND e.diagnostic_json IS NULL
@@ -109,27 +132,19 @@ pub(crate) async fn emitted_by_wake(
     .bind(&reference.prepare_id)
     .fetch_all(&mut *db)
     .await?;
-    let [(effect, event_id, raw, receipt)] = rows.as_slice() else {
+    let [row] = rows.as_slice() else {
         return Ok(false);
     };
-    let effect: super::FlowEffect030 = serde_json::from_str(effect)?;
-    let receipt: super::FlowReceipt030 = serde_json::from_str(receipt)?;
-    let event = argentic_core::durable_json::value(raw)?;
+    let Some((event, receipt)) = prepare_receipt(row, reference, producer)? else {
+        return Ok(false);
+    };
     let Some(activation) = event
         .pointer("/kind/Wake/activation_id")
         .and_then(serde_json::Value::as_str)
     else {
         return Ok(false);
     };
-    Ok(event_id == &format!("wake:{activation}")
-        && event["identity"] == serde_json::to_value(id)?
-        && event["eventId"] == *event_id
-        && receipt.event_id == *event_id
-        && receipt.effect_ids.contains(&effect.id)
-        && receipt.revision == effect.revision
-        && effect.identity == *id
-        && matches!(effect.kind, super::FlowEffectKind030::PrepareRoute {reference: r, producer: p}
-                    if r == *reference && p == *producer))
+    Ok(receipt.event_id == format!("wake:{activation}"))
 }
 
 /// A result delivered during Pause has no route until ResumeRun. Correlate
@@ -149,7 +164,7 @@ pub(crate) async fn emitted_by_resume(
     }
     let id = &reference.identity;
     let rows = sqlx::query(
-        "SELECT o.effect_json,e.event_id,e.event_json,e.receipt_json,
+        "SELECT o.effect_id,o.effect_json,e.event_id,e.event_json,e.receipt_json,
                 t.event_id AS origin,t.event_json AS terminal,f.effect_json AS failure
          FROM engine_flow030_outbox o JOIN engine_flow030_events e USING(system_id,invocation_id,event_id)
          JOIN engine_flow030_runs run USING(system_id,invocation_id)
@@ -184,10 +199,9 @@ pub(crate) async fn emitted_by_resume(
     let [row] = rows.as_slice() else {
         return Ok(false);
     };
-    let effect: super::FlowEffect030 = serde_json::from_str(row.try_get("effect_json")?)?;
-    let receipt: super::FlowReceipt030 = serde_json::from_str(row.try_get("receipt_json")?)?;
-    let event_id: &str = row.try_get("event_id")?;
-    let event = argentic_core::durable_json::value(row.try_get("event_json")?)?;
+    let Some((event, receipt)) = prepare_receipt(row, reference, producer)? else {
+        return Ok(false);
+    };
     let terminal = argentic_core::durable_json::value(row.try_get("terminal")?)?;
     let origin: &str = row.try_get("origin")?;
     if terminal["identity"] != serde_json::to_value(id)? || terminal["eventId"] != origin {
@@ -217,22 +231,16 @@ pub(crate) async fn emitted_by_resume(
         _ => false,
     };
     Ok(matches_result
-        && event_id.strip_prefix("operator:").is_some_and(|digest| {
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        })
-        && event["identity"] == serde_json::to_value(id)?
-        && event["eventId"] == event_id
-        && event["kind"] == serde_json::json!({"Operator":"ResumeRun"})
-        && receipt.event_id == event_id
-        && receipt.effect_ids.contains(&effect.id)
-        && receipt.revision == effect.revision
-        && reference.revision == effect.revision
-        && effect.identity == *id
-        && matches!(effect.kind, super::FlowEffectKind030::PrepareRoute {reference: r, producer: p}
-                    if r == *reference && p == *producer))
+        && receipt
+            .event_id
+            .strip_prefix("operator:")
+            .is_some_and(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            })
+        && event["kind"] == serde_json::json!({"Operator":"ResumeRun"}))
 }
 
 /// Preparing a route is local. Its claim, receipt and admission of the
