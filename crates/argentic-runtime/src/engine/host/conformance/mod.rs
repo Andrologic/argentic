@@ -935,6 +935,8 @@ async fn native_timeline(
     let host = &f.host;
     let cancel = CancellationToken::new();
     let native_config = f.config.clone();
+    // Keep the two large futures off the test thread's stack. In debug
+    // builds the timeout and join otherwise nest their full state machines.
     let supervisor = supervise_with_steer_port030(
         Some(&f.host),
         host,
@@ -997,7 +999,8 @@ async fn native_timeline(
             })
         }),
         None,
-    );
+    )
+    .boxed_local();
     let checkpoint = scenario
         .timeline
         .iter()
@@ -1388,7 +1391,8 @@ async fn native_timeline(
         assert!(view.state.verdict.is_some());
         assert!(view.state.activations.iter().all(|a| !a.physical));
         Ok::<_, crate::persistence::dto::EngineFailure>(view)
-    };
+    }
+    .boxed_local();
     let guarded_timeline = async {
         let result = std::panic::AssertUnwindSafe(tokio::time::timeout(
             std::time::Duration::from_secs(30),
