@@ -73,12 +73,18 @@ routes empruntées, les horloges et les décisions humaines. L’hôte refuse
 la reprise si un travail externe reste actif, si une preuve est incomplète
 ou si le résultat d’un effet est incertain.
 
-Une coupure juste après la réussite d’une mission isolée peut laisser la
-préparation de sa route directe en file. L’hôte peut terminer ce calcul
-local si le reçu de fin désigne cette opération précise, si elle n’a pas
-encore été revendiquée et si aucune lecture de contenu n’a commencé.
-Il vérifie toute attestation de source existante et conserve la sortie
-du producteur, même si une seconde coupure survient pendant l’attente.
+Une coupure peut survenir entre la fin physique d’une mission et la
+préparation de sa route. Pour une instance isolée comme pour une
+conversation Argentic, l’hôte peut terminer ce calcul local si le reçu
+désigne cette opération précise, si elle est encore en file et si aucune
+lecture de contenu n’a commencé. Cette règle couvre aussi la sortie de
+compositions imbriquées et les résultats différés par une pause.
+
+Au réveil, la sortie provient toujours de la mission qui a alimenté
+l’attente. L’hôte vérifie les attestations des routes en file et des
+routes déjà empruntées, même si la conversation a avancé depuis ou si
+plusieurs redémarrages ont eu lieu. Il ne soumet pas la mission une
+seconde fois.
 
 Pour chaque édition, l’hôte reconstitue les approbations à partir du
 plan et du message d’origine. Il vérifie le titre, la description, les
@@ -263,6 +269,7 @@ cargo test --lib host::conformance::waits
 cargo test --lib standalone::recovery::waits
 cargo test --test host_restart waits::
 cargo test --lib cli_harnesses::waits
+cargo test --lib argentic_tests::route_recovery
 ```
 
 Le premier groupe rejoue les 18 scénarios obligatoires du

@@ -147,6 +147,24 @@ pub(crate) async fn emitted_by_wake(
     Ok(receipt.event_id == format!("wake:{activation}"))
 }
 
+/// An output can immediately leave one or more compositions. The reducer
+/// selects a named route on the enclosing compose while preserving the
+/// original producer. The receipt and replay prove the exact selected effect.
+fn result_route(reference: &super::PrepareRef030, producer: &super::Producer030) -> bool {
+    let Some(step) = &producer.step else {
+        return false;
+    };
+    let source = &reference.route.source;
+    if reference.activation_id == producer.activation_id {
+        return source == step;
+    }
+    reference.route.kind == "normal"
+        && reference.route.key.is_some()
+        && !source.is_empty()
+        && source.len() < step.len()
+        && step.starts_with(source)
+}
+
 /// A result delivered during Pause has no route until ResumeRun. Correlate
 /// that exact continuation with the preceding completed, joined work and
 /// the accepted operator receipt. The adoption replay also rebuilds the
@@ -156,9 +174,7 @@ pub(crate) async fn emitted_by_resume(
     reference: &super::PrepareRef030,
     producer: &super::Producer030,
 ) -> flow_store030::StoreResult<bool> {
-    if !matches!(producer.kind.as_str(), "agent" | "approval")
-        || reference.activation_id != producer.activation_id
-        || Some(&reference.route.source) != producer.step.as_ref()
+    if !matches!(producer.kind.as_str(), "agent" | "approval") || !result_route(reference, producer)
     {
         return Ok(false);
     }
@@ -243,10 +259,10 @@ pub(crate) async fn emitted_by_resume(
         && event["kind"] == serde_json::json!({"Operator":"ResumeRun"}))
 }
 
-/// A fresh agent can finish just before its first route is prepared.
+/// An agent can finish just before its first route is prepared.
 /// Its physical result and that pure preparation are committed together. An
 /// unrelated notification, start or previous session never grants this right.
-pub(crate) async fn emitted_by_external_work(
+pub(crate) async fn emitted_by_agent_result(
     db: &mut sqlx::SqliteConnection,
     reference: &super::PrepareRef030,
     producer: &super::Producer030,
@@ -254,8 +270,7 @@ pub(crate) async fn emitted_by_external_work(
     use crate::persistence::flow030::{FlowPlan030, Instance030};
     if producer.kind != "agent"
         || reference.route.kind != "normal"
-        || reference.activation_id != producer.activation_id
-        || Some(&reference.route.source) != producer.step.as_ref()
+        || !result_route(reference, producer)
     {
         return Ok(false);
     }
@@ -301,20 +316,24 @@ pub(crate) async fn emitted_by_external_work(
         .map_err(|_| flow_store030::StoreError030::Authority)?;
     let start: &str = row.try_get("start_effect_id")?;
     let work = &event["kind"]["WorkResult"];
+    let Some(frozen) = plan.agents.iter().find(|a| a["agentName"] == agent) else {
+        return Ok(false);
+    };
     Ok(plan.versions.contract == argentic_core::AGSDL_070
         && plan.steps.iter().any(|s| s.r#type == "wait")
         && plan.steps.iter().any(|s| {
             s.r#type == "agent"
                 && Some(&s.address) == producer.step.as_ref()
-                && s.instance == Some(Instance030::New)
                 && s.agent.as_deref() == Some(agent)
-        })
-        && plan.agents.iter().any(|a| {
-            a["agentName"] == agent
-                && matches!(
-                    a["harness"].as_str(),
-                    Some("argentic" | "codex" | "claude-code" | "opencode")
-                )
+                && match frozen["harness"].as_str() {
+                    // Continuous histories are independently authenticated
+                    // against this work and its instance before adoption.
+                    Some("argentic") => s.instance.is_some(),
+                    Some("codex" | "claude-code" | "opencode") => {
+                        s.instance == Some(Instance030::New)
+                    }
+                    _ => false,
+                }
         })
         && receipt.event_id == terminal
         && work["work"]["activationId"] == producer.activation_id
@@ -346,7 +365,7 @@ pub(crate) async fn unclaimed_continuation(
     Ok(absent
         && (emitted_by_wake(db, reference, producer).await?
             || emitted_by_resume(db, reference, producer).await?
-            || emitted_by_external_work(db, reference, producer).await?))
+            || emitted_by_agent_result(db, reference, producer).await?))
 }
 
 /// A process can die between attesting, preparing and claiming the next
@@ -363,5 +382,5 @@ pub(crate) async fn route_owner_matches(
             .await?
             && (emitted_by_wake(db, reference, producer).await?
                 || emitted_by_resume(db, reference, producer).await?
-                || emitted_by_external_work(db, reference, producer).await?)))
+                || emitted_by_agent_result(db, reference, producer).await?)))
 }

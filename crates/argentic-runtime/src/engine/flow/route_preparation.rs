@@ -155,9 +155,9 @@ pub(super) async fn retained_occurrence(
     Ok(stored == Some(serde_json::to_string(proof)?))
 }
 
-/// A discarded agent has no checkpoint that can attest its outgoing data.
-/// Verify each consumed preparation once, including all fan-out positions,
-/// before allowing another owner to use the graph.
+/// A conversation checkpoint does not attest its outgoing routes. Verify
+/// pending sources and each consumed preparation, including all fan-out
+/// positions, before allowing another owner to use the graph.
 pub(crate) async fn verify_retained_routes(
     db: &mut SqliteConnection,
     state: &crate::persistence::flow030::FlowState030,

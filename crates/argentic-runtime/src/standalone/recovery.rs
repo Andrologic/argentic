@@ -330,7 +330,13 @@ async fn paused_results(
     // A cut just after ResumeRun has consumed the deferred list, but the
     // same physical result now owns a still-unclaimed route. The transfer
     // also verifies that outbox effect and the complete operator journal.
-    for p in state.preparations.iter().filter(|p| p.status == "pending") {
+    // A composition can already own the continuation. Its producer is
+    // then done and the composition itself was never a physical work.
+    for p in state
+        .preparations
+        .iter()
+        .filter(|p| p.status == "pending" && p.reference.activation_id == p.producer.activation_id)
+    {
         match crate::engine::flow::wait::emitted_by_resume(db, &p.reference, &p.producer).await {
             Ok(true) => pending.push((&p.reference.activation_id, "preparing", false)),
             Ok(false) => (),
@@ -507,33 +513,72 @@ fn agent_history<'a>(
     })
 }
 
-async fn verify_discarded(
+// The outbox separately proves that the physical result emitted this
+// unclaimed route and that there was no handoff, claim or reservation.
+fn preparing_result(state: &FlowState030, work: &Activation030) -> bool {
+    work.phase == "preparing"
+        && state.preparations.iter().any(|p| {
+            p.status == "pending"
+                && p.reference.activation_id == work.id
+                && p.producer.activation_id == work.id
+        })
+}
+
+fn route_error(error: StoreError030) -> crate::persistence::dto::EngineFailure {
+    match error {
+        StoreError030::Sql(error) => error.into(),
+        _ => unavailable(),
+    }
+}
+
+#[derive(Default)]
+struct FinishedAgents<'a> {
+    physical: BTreeMap<&'a str, String>,
+    native_attempts: BTreeMap<String, String>,
+}
+
+impl<'a> FinishedAgents<'a> {
+    fn remember(
+        &mut self,
+        work: &'a Activation030,
+        attempt: &str,
+        count_budget: bool,
+    ) -> Result<()> {
+        if self
+            .physical
+            .insert(&work.id, format!("physical:{attempt}"))
+            .is_some()
+        {
+            return Err(unavailable());
+        }
+        if count_budget {
+            self.native_attempts
+                .insert(work.id.clone(), attempt.to_owned());
+        }
+        Ok(())
+    }
+}
+
+async fn verify_discarded<'a>(
     db: &mut SqliteConnection,
     state: &FlowState030,
     plan: &FlowPlan030,
     private: &Value,
     document: &Value,
-    discarded: &[&Activation030],
+    discarded: &[&'a Activation030],
     deferred: &PausedResults,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<FinishedAgents<'a>> {
     // Fresh works may overlap. Each must independently prove a successful
     // submission, the original policy and a joined terminal event.
     let mut policies = BTreeMap::new();
-    let mut finished = BTreeMap::new();
-    let mut native_attempts = BTreeMap::new();
+    let mut finished = FinishedAgents::default();
     let mut codex_count = 0;
     for &work in discarded {
         let name = work.agent.as_ref().ok_or_else(unavailable)?;
         let instance = work.instance_id.as_ref().ok_or_else(unavailable)?;
-        // The outbox and the source verifier independently authenticate
-        // this unclaimed preparation and its originating WorkResult.
-        let preparing = work.phase == "preparing"
-            && state.preparations.iter().any(|p| {
-                p.status == "pending"
-                    && p.reference.activation_id == work.id
-                    && p.producer.activation_id == work.id
-            });
-        if (work.phase != "done" && !preparing && deferred.agents.get(instance) != Some(&work.id))
+        if (work.phase != "done"
+            && !preparing_result(state, work)
+            && deferred.agents.get(instance) != Some(&work.id))
             || work.physical
             || work.stop_effect_id.is_some()
             || work.step.is_none()
@@ -554,20 +599,15 @@ async fn verify_discarded(
                 .await?;
             codex_count += 1;
         }
-        finished.insert(work.id.as_str(), format!("physical:{attempt}"));
-        if document["agents"][name]["harness"] == "argentic" {
-            native_attempts.insert(work.id.clone(), attempt);
-        }
+        finished.remember(
+            work,
+            &attempt,
+            document["agents"][name]["harness"] == "argentic",
+        )?;
     }
     crate::engine::executors::codex::bindings::verify_count(db, &state.identity, codex_count)
         .await?;
-    crate::engine::flow::route_preparation::verify_retained_routes(db, state, &finished)
-        .await
-        .map_err(|error| match error {
-            StoreError030::Sql(error) => crate::persistence::dto::EngineFailure::from(error),
-            _ => unavailable(),
-        })?;
-    Ok(native_attempts)
+    Ok(finished)
 }
 
 // Called inside the same transaction that will transfer ownership.
@@ -670,10 +710,10 @@ async fn verified_checkpoint<'a>(
     if !consistent {
         return Err(unavailable());
     }
-    let mut attempts = if !external.is_empty() || ordered {
+    let mut finished = if !external.is_empty() || ordered {
         verify_discarded(db, state, &plan, &private, &document, &discarded, deferred).await?
     } else {
-        BTreeMap::new()
+        FinishedAgents::default()
     };
     let mut sessions = Vec::new();
     for Conversation {
@@ -712,13 +752,15 @@ async fn verified_checkpoint<'a>(
         let admission = expected_admission(&plan, &private, &document["agents"][agent])?;
         let mut previous_end = String::from("0");
         for work in &works {
-            if (work.phase != "done" && deferred_agent != Some(&work.id))
+            let last = work.id == latest.id;
+            if (work.phase != "done"
+                && deferred_agent != Some(&work.id)
+                && !(last && preparing_result(state, work)))
                 || work.physical
                 || work.stop_effect_id.is_some()
             {
                 return Err(unavailable());
             }
-            let last = work.id == latest.id;
             let (end, attempt) = completed_work(
                 db,
                 state,
@@ -733,9 +775,7 @@ async fn verified_checkpoint<'a>(
             )
             .await?;
             previous_end = end;
-            if ordered && attempts.insert(work.id.clone(), attempt.clone()).is_some() {
-                return Err(unavailable());
-            }
+            finished.remember(work, &attempt, ordered)?;
             if last {
                 sessions.push(RestartSession {
                     latest,
@@ -745,8 +785,22 @@ async fn verified_checkpoint<'a>(
             }
         }
     }
+    if plan.versions.contract == argentic_core::AGSDL_070
+        && plan.steps.iter().any(|s| s.r#type == "wait")
+    {
+        // A Wake or a composition can relay an earlier result, even after
+        // another turn in the same conversation. Check the original work
+        // for every retained source, not just the most recent checkpoint.
+        crate::engine::flow::route_preparation::verify_retained_routes(
+            db,
+            state,
+            &finished.physical,
+        )
+        .await
+        .map_err(route_error)?;
+    }
     let run_budget = if ordered {
-        run_checkpoint::verified(db, id, &attempts).await?
+        run_checkpoint::verified(db, id, &finished.native_attempts).await?
     } else {
         if sessions.is_empty() {
             return Ok(None);
@@ -809,7 +863,7 @@ fn expected_admission<'a>(
 }
 
 enum StoredHistory {
-    // External instances never own native history, even an empty snapshot.
+    // Fresh instances never own native history, even an empty snapshot.
     Absent,
     Superseded,
     Latest,

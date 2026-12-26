@@ -2088,6 +2088,13 @@ from its own latest verified history. Fresh instances contribute only
 their results and spending. Use the built-in adapters to enable this
 profile. The resolved plan must contain a wait.
 
+For both fresh and continuing agents, a restart can complete the local
+route calculation after a joined result, including one relayed by nested
+compositions or deferred by a pause. The exact preparation must still be
+pending with no previous claim or content read. Recovery matches every
+retained agent source to its original work, even if a later turn in the
+same conversation has already produced a newer checkpoint.
+
 If the plan includes a fresh Argentic instance or several distinct native
 conversations, the host records one private budget receipt per successful
 Argentic activation. Each writer samples the shared allowance under the

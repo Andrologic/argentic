@@ -57,8 +57,8 @@ pub(crate) async fn wait_source_origin_tx(
     )))
 }
 
-/// An agent may finish before a pause ends or before a fresh external
-/// result is routed. The previous owner admitted the work, but the new owner prepares its
+/// An agent may finish before a pause ends or just before a route is
+/// prepared. The previous owner admitted the work and the new owner prepares its
 /// first route. verify_accepted_work still checks the exact physical receipt,
 /// submitted output, agent and instructions against this original writer.
 async fn recovered_agent_origin(
@@ -68,7 +68,7 @@ async fn recovered_agent_origin(
     producer: &Producer030,
     source_json: &str,
 ) -> Verified<Option<(EngineOwner, String)>> {
-    use crate::engine::flow::wait::{emitted_by_external_work, emitted_by_resume, emitted_by_wake};
+    use crate::engine::flow::wait::{emitted_by_agent_result, emitted_by_resume, emitted_by_wake};
     let id = &capture.identity;
     let capture_sha = sha(&serde_json::to_vec(capture)?);
     let prior: Option<(String, String)> = sqlx::query_as(
@@ -93,7 +93,7 @@ async fn recovered_agent_origin(
         generation,
     );
     if emitted_by_resume(db, reference, producer).await?
-        || emitted_by_external_work(db, reference, producer).await?
+        || emitted_by_agent_result(db, reference, producer).await?
     {
         return Ok(Some(origin));
     }
@@ -101,7 +101,7 @@ async fn recovered_agent_origin(
         return Ok(None);
     }
     // A wait can follow an adopted ResumeRun or the first preparation of
-    // a finished external result. Retain the exact source across later cuts.
+    // a completed agent result. Retain the exact source across later cuts.
     let resumed = sqlx::query(
         "SELECT p.reference_json,p.owner_epoch,p.generation,
                 s.owner_epoch AS source_epoch,s.generation AS source_generation
@@ -131,7 +131,7 @@ async fn recovered_agent_origin(
         let reference: PrepareRef030 = serde_json::from_str(previous.try_get("reference_json")?)?;
         if reference.identity == *id
             && (emitted_by_resume(db, &reference, producer).await?
-                || emitted_by_external_work(db, &reference, producer).await?)
+                || emitted_by_agent_result(db, &reference, producer).await?)
             && crate::engine::flow::wait::route_owner_matches(
                 db,
                 &reference,

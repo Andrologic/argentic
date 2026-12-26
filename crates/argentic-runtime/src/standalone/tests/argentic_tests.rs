@@ -23,6 +23,8 @@ mod completion;
 mod delegation;
 #[path = "argentic_response.rs"]
 mod response;
+#[path = "agent_route_recovery.rs"]
+mod route_recovery;
 
 fn opt_in() -> BTreeSet<String> {
     BTreeSet::from(["argentic".into()])
