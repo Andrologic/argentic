@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Client de démonstration pour les petits workflows d’approbation AgSDL."""
+"""Client de démonstration pour les workflows d’approbation AgSDL."""
 
 import argparse
 from contextlib import contextmanager
@@ -13,6 +13,10 @@ import unicodedata
 
 class ReplayBusy(RuntimeError):
     """Un autre client utilise le créneau de vérification de l’hôte."""
+
+
+class PageChanged(RuntimeError):
+    """L’hôte a invalidé la suite d’une liste en cours de lecture."""
 
 
 def terminal_text(text):
@@ -58,8 +62,13 @@ def connection(args):
             proxy.stdin.flush()
             reply = read()
             if "result" not in reply:
-                if op == "verify" and reply.get("error", {}).get("code") == "REPLAY_BUSY":
+                error = reply.get("error", {})
+                if op == "verify" and error.get("code") == "REPLAY_BUSY":
                     raise ReplayBusy(display(reply))
+                if (op in ("inspect", "humans") and "continuation" in fields
+                        and error.get("code") == "CONFLICT"
+                        and error.get("pointer") == "continuation"):
+                    raise PageChanged(display(reply))
                 raise RuntimeError(display(reply))
             return reply["result"]
 
@@ -133,6 +142,56 @@ def decision(request):
     return {"kind": "approval", "choice": choice, "comment": comment}
 
 
+def needs_refresh(page):
+    return "snapshot" in page or any(
+        change["kind"] not in ("work", "usage", "diagnostic") for change in page["changes"]
+    )
+
+
+def read_changes(call, query, after, *, follow):
+    """Lire jusqu’à une modification des vues ou la fin du rattrapage."""
+    while True:
+        page = call("subscribe" if follow else "changes", query=query, after=after)
+        if needs_refresh(page) or (not follow and not page["hasMore"]):
+            return page
+        after = page["cursor"]
+
+
+def complete_pages(call, first, op, key, **scope):
+    while first["nextPage"] is not None:
+        page = call(op, continuation=first["nextPage"], **scope)
+        first[key].extend(page[key])
+        first["nextPage"] = page["nextPage"]
+
+
+def read_snapshot(call, query, page=None):
+    delay = 0.02
+    while True:
+        if page is None or "snapshot" not in page:
+            page = call("changes", query=query)
+        view = page["snapshot"]["projection"]
+        humans = page["snapshot"]["humans"]
+        if view["nextPage"] is None and humans["nextPage"] is None:
+            return page
+        try:
+            complete_pages(call, view, "inspect", "items", query=query)
+            complete_pages(call, humans, "humans", "requests", scope=humans["scope"])
+        except PageChanged:
+            # Ne jamais conserver une liste si l’autre est devenue périmée.
+            page = None
+        else:
+            # Une décision a pu changer après la lecture de sa dernière page.
+            check = read_changes(call, query, page["cursor"], follow=False)
+            if not needs_refresh(check):
+                page["cursor"] = check["cursor"]
+                return page
+            page = check
+            if "snapshot" in page:
+                continue
+        time.sleep(delay)
+        delay = min(delay * 2, 0.25)
+
+
 def finish(call, query, page):
     # Plusieurs observateurs peuvent atteindre le verdict au même instant.
     # Réessayer uniquement la lecture, jamais le dépôt d’une décision.
@@ -153,7 +212,7 @@ def finish(call, query, page):
             break
         pending -= 1
         page = call("subscribe", query=query, after=page["cursor"], waitMs=500)
-    page = call("changes", query=query)
+    page = read_snapshot(call, query)
     print("Verdict du workflow", display(page["snapshot"]["projection"]["verdict"]))
     for request in page["snapshot"]["humans"]["requests"]:
         flow = json.loads(request["flowJson"] or "{}")
@@ -171,14 +230,13 @@ def finish(call, query, page):
 
 
 def observe(call, query, interactive, seen):
-    page = call("changes", query=query)
+    page = None
     previous = None
     was_paused = False
     while True:
+        page = read_snapshot(call, query, page)
         snapshot = page["snapshot"]
         view, humans = snapshot["projection"], snapshot["humans"]
-        if view["nextPage"] is not None or humans["nextPage"] is not None:
-            raise RuntimeError("Cet exemple est limité aux exécutions d’une seule page.")
         if view["verdict"] is not None:
             finish(call, query, page)
             return None
@@ -215,14 +273,7 @@ def observe(call, query, interactive, seen):
             show_expiry(flow)
             if not interactive:
                 seen.add(request["id"])
-        while True:
-            page = call("subscribe", query=query, after=page["cursor"])
-            if "snapshot" in page:
-                break
-            if any(c["kind"] not in ("work", "usage", "diagnostic") for c in page["changes"]):
-                # Une lecture atomique remplace les deux vues et le curseur.
-                page = call("changes", query=query)
-                break
+        page = read_changes(call, query, page["cursor"], follow=True)
 
 
 def main():

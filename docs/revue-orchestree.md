@@ -123,8 +123,20 @@ Ils ne créent jamais d’exécution. `start` réutilise aussi une exécution
 existante pour cette clé. Pour une nouvelle revue, choisissez une clé neuve.
 Le client relit un instantané cohérent par `changes`, attend les changements
 par `subscribe` et renouvelle sa vue après une notification pertinente.
-Il libère la connexion pendant votre réflexion. Deux opérateurs qui répondent
-au même dossier restent soumis à sa révision et à l’arbitrage de l’hôte.
+
+Au-delà de 100 éléments dans la projection ou de 64 demandes humaines, le
+client parcourt les pages suivantes avec `inspect` et `humans`. Avant de vous
+présenter les choix, il vérifie les changements survenus pendant la lecture.
+Si l’hôte invalide une page ou signale une modification des étapes ou des
+demandes, le client reprend les deux listes depuis un nouvel instantané.
+Une forte activité peut donc retarder l’affichage. Le client rassemble
+les deux listes en mémoire et inclut les décisions de toutes les pages
+dans le bilan final.
+
+Le client libère la connexion pendant votre réflexion. Une demande peut
+expirer ou recevoir une autre réponse entre-temps. L’hôte vérifie la
+révision de la demande et arbitre les réponses concurrentes. Le client
+ne reporte jamais votre choix sur une nouvelle demande.
 
 Si l’opérateur a mis le workflow en pause, les décisions ouvertes restent
 accessibles avec `review`. Le client affiche leur échéance en UTC lorsque
@@ -140,10 +152,9 @@ le rejeu est indisponible et affiche le verdict enregistré, les décisions
 et la consommation. Relancez `watch` pour vérifier le dossier plus tard.
 Ces tentatives ne renvoient jamais la réponse humaine.
 
-Le client couvre les petites exécutions dont les étapes et les demandes
-tiennent sur une page. Il prend uniquement en charge les choix d’approbation
-déclarés dans le workflow. Pour une question d’agent, une autorisation d’outil,
-une entrée personnalisée ou un parcours paginé, utilisez les
+Le client prend uniquement en charge les choix d’approbation déclarés
+dans le workflow. Pour une question d’agent, une autorisation d’outil
+ou une entrée personnalisée, utilisez les
 [commandes du protocole](../crates/argentic-runtime/HOST.md#commands).
 
 Fermer un client conserve le travail du serveur. Arrêter le serveur avec
