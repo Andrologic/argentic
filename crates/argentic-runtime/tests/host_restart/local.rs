@@ -25,6 +25,9 @@ fn server(root: &Path) -> Command {
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
+    if root.join("argentic.json").exists() {
+        command.args(["--argentic-config", "argentic.json"]);
+    }
     command
 }
 
@@ -102,6 +105,85 @@ async fn operator_client(root: &Path, args: &[&str], input: &str, success: bool)
         .unwrap();
     assert_eq!(out.status.success(), success, "{out:?}");
     String::from_utf8(out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn example_operator_reads_a_completed_agent_without_relaunching_it() {
+    let mut provider = mock_chat::Server::start().await;
+    let temp = agent_fixture(&provider, 2);
+    let root = temp.path();
+    std::fs::write(root.join("source.json"), mock_chat::document().to_string()).unwrap();
+    let mut host = listen(root).await;
+    let mut observer = attach(root).await;
+    let (identity, scope) = start(&mut observer).await;
+    let work = provider.next().await;
+    let client = async |args: &[&str]| operator_client(root, args, "", true).await;
+    let request = "start-approval-run";
+    let listing = client(&["sessions", request]).await;
+    let activation = listing
+        .lines()
+        .find_map(|line| line.strip_prefix("Activation "))
+        .unwrap_or_else(|| panic!("Missing activation in {listing}"));
+    let result = ["response", request, "--activation-id", activation];
+    let session = ["session", request, "--activation-id", activation];
+    assert!(client(&result).await.contains("Aucune réponse acceptée"));
+    operator_client(root, &["response", request], "", false).await;
+    operator_client(
+        root,
+        &["session", request, "--activation-id", "missing"],
+        "",
+        false,
+    )
+    .await;
+    let report = "Résultat confidentiel de la mission";
+    submit(work, report);
+    assert_eq!(verdict(&mut observer, &scope, &identity).await, "succeeded");
+    observer
+        .result(json!({"op":"shutdown","approved":[]}))
+        .await;
+
+    for restart in [false, true] {
+        if restart {
+            host = listen(root).await;
+            observer = attach(root).await;
+        }
+        let listing = client(&["sessions", request]).await;
+        assert!(listing.contains(activation), "{listing}");
+        let detail = client(&session).await;
+        assert!(detail.contains("available"), "{detail}");
+        let usage = client(&["usage", request]).await;
+        for expected in [
+            r#"Harnais "argentic""#,
+            r#"Agent "worker""#,
+            r#"Modèle "local/gpt-5.5#fixture""#,
+            "inputTokens",
+            "12",
+            "outputTokens",
+            "5",
+        ] {
+            assert!(usage.contains(expected), "{usage}");
+        }
+        for read in [listing, detail, usage] {
+            assert!(!read.contains(report), "{read}");
+        }
+        let answer = client(&result).await;
+        assert!(
+            answer.contains(r#"Résultat "report""#) && answer.contains(report),
+            "{answer}"
+        );
+        assert_eq!(
+            observer
+                .result(json!({"op":"runs"}))
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!provider.has_pending_request());
+        observer.result(json!({"op":"quit","approved":[]})).await;
+        clean_exit(&mut host).await;
+    }
 }
 
 #[tokio::test]
