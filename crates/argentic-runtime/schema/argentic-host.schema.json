@@ -3607,6 +3607,12 @@
               "$ref": "#/definitions/EngineSourceRevision"
             }
           ]
+        },
+        "unavailableRuns": {
+          "description": "Inconsistent Start records withheld from the first inventory page.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
         }
       },
       "additionalProperties": false
@@ -3998,6 +4004,12 @@
           "items": {
             "$ref": "#/definitions/RunInventoryEntry"
           }
+        },
+        "unavailableRuns": {
+          "description": "Number of inconsistent Start records withheld from this page.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
         }
       },
       "additionalProperties": false

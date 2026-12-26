@@ -33,6 +33,33 @@ pub struct StartReceipt030 {
     pub enter: Option<FlowReceipt030>,
 }
 
+impl StartReceipt030 {
+    /// Only an entry-bearing Start can have an Enter receipt. Check the
+    /// journal in both discovery and exact retry paths before returning it.
+    pub(crate) fn matches_enter(&self, has_entry: bool, journal: Option<&str>) -> bool {
+        match (has_entry, &self.enter, journal) {
+            (false, None, None) => true,
+            (true, Some(enter), Some(raw)) => {
+                enter.event_id == "start:enter"
+                    && enter.revision == "1"
+                    && serde_json::from_str::<FlowReceipt030>(raw).as_ref().ok() == Some(enter)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn enter_event(identity: &FlowIdentity030, entry: &EngineEntry) -> FlowEvent030 {
+    FlowEvent030 {
+        identity: identity.clone(),
+        event_id: "start:enter".into(),
+        expected_revision: "0".into(),
+        kind: FlowEventKind030::Enter {
+            message_json: entry.message_json.clone(),
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RetainedStart030 {
     pub receipt: StartReceipt030,
@@ -262,16 +289,91 @@ async fn lookup_tx<A: StartAuthority030, H: StartIntentHook + ?Sized>(
     Ok(Some(retained))
 }
 
+/// Check both directions before treating an idempotency key as available.
+/// A pre-upgrade file can already have a displaced key, so consult the
+/// partial index of original requests as well as the separate key links.
+/// The caller must be in the same snapshot as its Start lookup.
+pub(crate) async fn check_request_key(db: &mut SqliteConnection, request_id: &str) -> Result<()> {
+    let displaced: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM engine_start030_requests
+             WHERE json_extract(request_json,'$.requestId') IS NOT request_id
+               AND json_extract(request_json,'$.requestId')=?1
+         ) OR EXISTS(
+             SELECT 1 FROM engine_start_request_links l
+             LEFT JOIN engine_start030_requests s USING(system_id)
+             LEFT JOIN engine_start030_entries e ON e.system_id=l.system_id
+             WHERE l.request_id=?1 AND (s.request_id IS NOT l.request_id OR e.delivery_id IS NOT l.delivery_id)
+         ) OR EXISTS(
+             SELECT 1 FROM engine_start030_requests s
+             LEFT JOIN engine_start_request_links l USING(system_id)
+             WHERE s.request_id=?1 AND s.request_id IS NOT l.request_id
+         )",
+    )
+    .bind(request_id)
+    .fetch_one(db)
+    .await?;
+    if displaced {
+        return Err(failure(
+            "CORRELATION",
+            "requestId",
+            "Stored Start key no longer identifies its original run",
+        ));
+    }
+    Ok(())
+}
+
+// Embedded applications can use their own schema. Keep their original
+// delivery registry contract until they install the optional Start links.
+async fn has_request_links(db: &mut SqliteConnection) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='engine_start_request_links')",
+    )
+    .fetch_one(db)
+    .await?)
+}
+
+async fn delivery_taken(db: &mut SqliteConnection, id: &str) -> Result<bool> {
+    let query = if has_request_links(db).await? {
+        "SELECT EXISTS(SELECT 1 FROM engine_start030_entries WHERE delivery_id=?1)
+             OR EXISTS(SELECT 1 FROM engine_start_request_links WHERE delivery_id=?1)
+             OR EXISTS(SELECT 1 FROM engine_start030_requests
+                       WHERE json_extract(request_json,'$.entry.deliveryId')=?1)"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM engine_start030_entries WHERE delivery_id=?1)"
+    };
+    Ok(sqlx::query_scalar(query).bind(id).fetch_one(db).await?)
+}
+
 /// Read and correlate the immutable Start. The caller verifies the owner
 /// and host-specific capture before returning the record.
 pub(crate) async fn read_retained_tx(
     db: &mut SqliteConnection,
     request: &EngineStartRequest,
 ) -> Result<Option<RetainedStart030>> {
-    let Some(row) = sqlx::query("SELECT request_json,capture_json,receipt_json,system_id,invocation_id,snapshot_id,capture_epoch FROM engine_start030_requests WHERE request_id=?")
-        .bind(&request.request_id).fetch_optional(&mut *db).await? else { return Ok(None); };
+    if has_request_links(db).await? {
+        check_request_key(db, &request.request_id).await?;
+    }
+    let Some(row) = sqlx::query(
+        "SELECT s.request_json,s.capture_json,s.receipt_json,s.system_id,s.invocation_id,
+                s.snapshot_id,s.capture_epoch,e.delivery_id,r.source_json,
+                initial.event_json,initial.receipt_json AS enter_receipt
+         FROM engine_start030_requests s
+         LEFT JOIN engine_start030_entries e USING(system_id)
+         LEFT JOIN engine_flow030_runs r ON r.system_id=s.system_id AND r.invocation_id=s.invocation_id
+             AND r.snapshot_id=s.snapshot_id AND r.epoch=s.capture_epoch
+         LEFT JOIN engine_flow030_events initial ON initial.system_id=s.system_id
+             AND initial.invocation_id=s.invocation_id AND initial.event_id='start:enter'
+         WHERE s.request_id=?",
+    )
+    .bind(&request.request_id)
+    .fetch_optional(&mut *db)
+    .await? else { return Ok(None); };
     let prior: EngineStartRequest = serde_json::from_str(row.try_get("request_json")?)?;
-    if prior != *request {
+    if prior != *request
+        || prior.entry.as_ref().map(|entry| entry.delivery_id.as_str())
+            != row.try_get::<Option<&str>, _>("delivery_id")?
+    {
         return Err(failure(
             "CORRELATION",
             "requestId",
@@ -285,6 +387,12 @@ pub(crate) async fn read_retained_tx(
         || row.try_get::<&str, _>("invocation_id")? != capture.identity.flow_invocation_id
         || row.try_get::<&str, _>("snapshot_id")? != capture.identity.snapshot_id
         || row.try_get::<&str, _>("capture_epoch")? != capture.identity.epoch
+        || row
+            .try_get::<Option<&str>, _>("source_json")?
+            .and_then(|raw| serde_json::from_str::<EngineSourceRevision>(raw).ok())
+            .as_ref()
+            != Some(&capture.source)
+        || !receipt.matches_enter(request.entry.is_some(), row.try_get("enter_receipt")?)
     {
         return Err(failure(
             "CORRELATION",
@@ -293,6 +401,30 @@ pub(crate) async fn read_retained_tx(
         ));
     }
     validate_capture(request, &capture)?;
+    let raw = row.try_get::<Option<&str>, _>("event_json")?;
+    match (&request.entry, &receipt.enter, raw) {
+        (None, None, None) => {}
+        (Some(entry), Some(enter), Some(raw)) => {
+            let event = enter_event(&capture.identity, entry);
+            if serde_json::to_string(&event)? != raw {
+                return Err(failure(
+                    "CORRELATION",
+                    "entry",
+                    "Stored entry and event differ",
+                ));
+            }
+            flow_store030::verify_input_readback_tx(db, &event, raw, enter)
+                .await
+                .map_err(store_error)?;
+        }
+        _ => {
+            return Err(failure(
+                "CORRELATION",
+                "entry",
+                "Missing or unexpected entry event",
+            ))
+        }
+    }
     Ok(Some(RetainedStart030 { receipt, capture }))
 }
 
@@ -418,13 +550,7 @@ async fn start_linked_with_outcome<A: StartAuthority030, H: StartIntentHook + ?S
     // keeps this check and the entry-recording trigger under the same writer
     // lock, even if another Start committed while we prepared the capture.
     if let Some(entry) = &request.entry {
-        let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM engine_start030_entries WHERE delivery_id=?)",
-        )
-        .bind(&entry.delivery_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if taken {
+        if delivery_taken(&mut tx, &entry.delivery_id).await? {
             return Err(failure(
                 "CONFLICT",
                 "/entry/deliveryId",
@@ -443,19 +569,10 @@ async fn start_linked_with_outcome<A: StartAuthority030, H: StartIntentHook + ?S
     .await
     .map_err(store_error)?;
     let enter = if plan.entry.is_some() {
-        let message = &request
-            .entry
-            .as_ref()
-            .expect("validated entry")
-            .message_json;
-        let event = FlowEvent030 {
-            identity: capture.identity.clone(),
-            event_id: "start:enter".into(),
-            expected_revision: "0".into(),
-            kind: FlowEventKind030::Enter {
-                message_json: message.clone(),
-            },
-        };
+        let event = enter_event(
+            &capture.identity,
+            request.entry.as_ref().expect("validated entry"),
+        );
         match flow_store030::apply_tx(&mut tx, authority, &event)
             .await
             .map_err(store_error)?

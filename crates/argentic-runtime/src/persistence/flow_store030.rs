@@ -282,13 +282,17 @@ pub(crate) async fn verify_input_readback_tx(
     raw: &str,
     receipt: &FlowReceipt030,
 ) -> StoreResult<()> {
-    if let Some(expected) = input_event_fingerprint(event, raw) {
+    // Replayed Starts also bind short entries to the reducer's independent
+    // record so replacing both journal copies cannot substitute a receipt.
+    if matches!(event.kind, FlowEventKind030::Enter { .. })
+        || (raw.len() >= INPUT_EVENT_FINGERPRINT_MIN_BYTES
+            && matches!(event.kind, FlowEventKind030::Deliver { .. }))
+    {
         let (state, _) = load(db, &event.identity, false).await?;
         let record = event_record_tx(db, &state, &event.event_id)
             .await?
             .ok_or(StoreError030::Missing)?;
-        if record.receipt != *receipt || (record.event_json != raw && record.event_json != expected)
-        {
+        if !retained_event_matches(&record, raw, receipt)? {
             return Err(StoreError030::Conflict);
         }
     }

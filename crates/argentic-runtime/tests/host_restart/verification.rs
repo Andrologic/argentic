@@ -25,6 +25,189 @@ async fn settled_report(host: &mut Process, scope: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn displaced_start_key_never_opens_a_second_run_or_redirects_a_command() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    // The delivery key is independent. A second Start using the vacated
+    // request key would otherwise pass the delivery uniqueness check.
+    let (identity, original) = start(&mut before).await;
+    before.approval(&original, None).await;
+    let healthy = before
+        .result(json!({
+            "op":"start","requestId":"other",
+            "entry":{"deliveryId":"other-entry","messageJson":"{}"}
+        }))
+        .await;
+    let other = json!({"systemStartId":healthy["receipt"]["identity"]["systemStartId"],
+        "source":healthy["source"]});
+    let request = before.approval(&other, None).await;
+    corrupt(
+        root,
+        Some("engine_start030_immutable"),
+        "UPDATE engine_start030_requests SET request_id='displaced',
+         request_json=json_set(request_json,'$.requestId','displaced')
+         WHERE request_id='start-approval-run'",
+    )
+    .await;
+
+    async fn assert_isolated(host: &mut Process, other: &Value) {
+        for key in ["start-approval-run", "displaced"] {
+            for command in [
+                json!({"op":"lookupRun","requestId":key}),
+                json!({"op":"start","requestId":key,"entry":{"deliveryId":key,"messageJson":"{}"}}),
+            ] {
+                let reply = host.send(command).await;
+                assert_eq!(reply["error"]["code"], "CORRELATION", "{reply}");
+            }
+        }
+        let all = host.send(json!({"op":"runs"})).await;
+        assert_eq!(all["error"]["code"], "CORRELATION");
+        let page = host.result(json!({"op":"runs","page":{}})).await;
+        assert_eq!(page["unavailableRuns"], 1);
+        assert_eq!(page["nextPage"], Value::Null);
+        let found = host
+            .result(json!({"op":"lookupRun","requestId":"other"}))
+            .await;
+        assert_eq!(found["runs"], page["runs"]);
+        assert_eq!(found["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            found["runs"][0]["receipt"]["identity"]["systemStartId"],
+            other["systemStartId"]
+        );
+    }
+
+    assert_isolated(&mut before, &other).await;
+    assert_eq!(
+        verify(&mut before, &original).await["difference"],
+        "capture"
+    );
+    before.child.kill().await.unwrap();
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_isolated(&mut after, &other).await;
+    assert_eq!(owner_transfers(root).await, 1);
+    assert_eq!(
+        verdict(&mut after, &original, &identity).await,
+        "interrupted"
+    );
+    let report = settled_report(&mut after, &original).await;
+    assert_eq!(report["status"], "diverged");
+    assert_eq!(report["difference"], "capture");
+    assert_eq!(after.approval(&other, None).await["id"], request["id"]);
+    after.result(answer(&other, &request, "still-safe")).await;
+    assert_eq!(
+        verdict(&mut after, &other, &healthy["receipt"]["identity"]).await,
+        "succeeded"
+    );
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn start_retry_needs_the_original_message_and_enter_effects() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut host = Process::open(root, POLICY, true).await;
+    let original = r#"{"resources":{"n":{"value":9007199254740993.00}}}"#;
+    let command = |request: &str, message: &str| {
+        json!({
+            "op":"start","requestId":request,
+            "entry":{"deliveryId":format!("entry-{request}"),"messageJson":message}
+        })
+    };
+    for key in ["effects", "message", "healthy"] {
+        let run = host.result(command(key, original)).await;
+        let scope = json!({"systemStartId":run["receipt"]["identity"]["systemStartId"],"source":run["source"]});
+        host.approval(&scope, None).await;
+        assert_eq!(host.result(command(key, original)).await, run);
+    }
+    let changed = original.replace(".00", ".0");
+    corrupt(
+        root, Some("engine_start030_immutable"),
+        "UPDATE engine_start030_requests SET request_json=json_set(request_json,'$.entry.messageJson',
+         replace(json_extract(request_json,'$.entry.messageJson'),'.00','.0')) WHERE request_id='message'",
+    ).await;
+    corrupt(
+        root, Some("engine_start030_immutable"),
+        "UPDATE engine_start030_requests SET receipt_json=json_set(receipt_json,'$.enter',
+         json((SELECT receipt_json->'$.enter' FROM engine_start030_requests WHERE request_id='healthy')))
+         WHERE request_id='effects'",
+    ).await;
+    for both in [false, true] {
+        if both {
+            host.child.kill().await.unwrap();
+            // Matching journal copies still need the reducer's record
+            // and effects belonging to this system, invocation and event.
+            corrupt(
+                root, None,
+                "UPDATE engine_flow030_events SET receipt_json=(
+                 SELECT receipt_json->'$.enter' FROM engine_start030_requests WHERE request_id='effects')
+                 WHERE event_id='start:enter' AND system_id=(
+                 SELECT system_id FROM engine_start030_requests WHERE request_id='effects')",
+            ).await;
+            host = Process::open(root, POLICY, true).await;
+        }
+        for key in ["effects", "message"] {
+            let message = if key == "message" {
+                changed.as_str()
+            } else {
+                original
+            };
+            for attempt in [
+                command(key, message),
+                json!({"op":"lookupRun","requestId":key}),
+            ] {
+                let reply = host.send(attempt).await;
+                assert_eq!(
+                    reply["error"]["code"], "CORRELATION",
+                    "{key} {both} {reply}"
+                );
+            }
+        }
+        let page = host.result(json!({"op":"runs","page":{}})).await;
+        assert_eq!(page["unavailableRuns"], 2);
+        assert_eq!(page["runs"].as_array().unwrap().len(), 1);
+        let ok = host.result(command("healthy", original)).await;
+        assert_eq!(page["runs"][0]["receipt"], ok["receipt"]);
+    }
+    let ids = host.result(json!({"op":"activeRuns"})).await;
+    host.result(json!({"op":"quit","approved":ids["systemStartIds"]}))
+        .await;
+    assert!(host.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn a_missing_start_delivery_registration_never_frees_the_delivery_id() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut host = Process::open(root, POLICY, true).await;
+    let (_, scope) = start(&mut host).await;
+    host.approval(&scope, None).await;
+    host.child.kill().await.unwrap();
+    corrupt(
+        root,
+        Some("engine_start030_entry_retained"),
+        "DELETE FROM engine_start030_entries WHERE delivery_id='entry'",
+    )
+    .await;
+    let mut host = Process::open(root, POLICY, true).await;
+    let new_start = |delivery: &str| {
+        json!({
+            "op":"start","requestId":"other",
+            "entry":{"deliveryId":delivery,"messageJson":"{}"}
+        })
+    };
+    let reply = host.send(new_start("entry")).await;
+    assert_eq!(reply["error"]["code"], "CONFLICT", "{reply}");
+    assert_eq!(reply["error"]["pointer"], "/entry/deliveryId");
+    let ok = host.result(new_start("unused")).await;
+    let id = &ok["receipt"]["identity"]["systemStartId"];
+    assert_ne!(*id, scope["systemStartId"]);
+    host.result(json!({"op":"quit","approved":[id]})).await;
+    assert!(host.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn approval_preserves_literal_json_keys_through_delivery_and_replay() {
     let temp = fixture_for_contract("agsdl-0.7.0", wait_flow(3_600_000));
     let root = temp.path();

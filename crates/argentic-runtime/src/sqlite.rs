@@ -12,7 +12,7 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "standalone-023";
+pub const SCHEMA_REVISION: &str = "standalone-024";
 const LEGACY_REVISION: &str = "post-042";
 const REVISION_SCHEMA: &str =
     "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
@@ -228,6 +228,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new(
         "023-human-event-request",
         include_str!("../assets/schema/human_event_request.sql"),
+    ),
+    Migration::new(
+        "024-start-request-links",
+        include_str!("../assets/schema/start_request_links.sql"),
     ),
 ];
 
@@ -846,6 +850,10 @@ mod tests {
             "023-human-event-request",
             "0835838f6e643ed0f9b43e6f250a26605e93357f047afd9f279c67c470d1b8f0",
         ),
+        (
+            "024-start-request-links",
+            "3ca6d8523bd033586184401f31ddfbbba66c0daa56e881580a8bc411c7872511",
+        ),
     ];
 
     #[test]
@@ -1015,11 +1023,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrade_preserves_start_links_and_finds_displaced_preexisting_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = legacy_file(&path).await;
+        sqlx::raw_sql(
+            r#"INSERT INTO engine_flow030_runs VALUES
+               ('a','flow','snapshot','epoch','{}','{}','{}'),
+               ('b','flow','snapshot','epoch','{}','{}','{}');
+               INSERT INTO engine_start030_requests VALUES
+               ('moved','{"requestId":"old"}','a','flow','snapshot','epoch','{}','{}'),
+               ('ok','{"requestId":"ok"}','b','flow','snapshot','epoch','{}','{}');"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        for _ in 0..2 {
+            let pool = open_file(&path).await.unwrap();
+            let mut db = pool.acquire().await.unwrap();
+            let keys: Vec<(String, String)> = sqlx::query_as(
+                "SELECT system_id,request_id FROM engine_start_request_links ORDER BY system_id",
+            )
+            .fetch_all(&mut *db)
+            .await
+            .unwrap();
+            assert_eq!(
+                keys,
+                [("a".into(), "moved".into()), ("b".into(), "ok".into())]
+            );
+            use crate::persistence::start030::check_request_key;
+            assert_eq!(
+                check_request_key(&mut db, "old").await.unwrap_err().code,
+                "CORRELATION"
+            );
+            check_request_key(&mut db, "ok").await.unwrap();
+            check_request_key(&mut db, "unused").await.unwrap();
+            for mutation in [
+                "DELETE FROM engine_start_request_links WHERE system_id='a'",
+                "UPDATE engine_start_request_links SET request_id='new' WHERE system_id='a'",
+            ] {
+                assert!(sqlx::query(mutation).execute(&mut *db).await.is_err());
+            }
+            drop(db);
+            pool.close().await;
+        }
+    }
+
+    #[tokio::test]
     async fn resumes_from_a_verified_ledger_prefix_without_rewriting_history() {
         let temp = tempfile::tempdir().unwrap();
         const HISTORY: &str =
             "SELECT id, applied_at, checksum FROM argentic_schema_migrations ORDER BY id";
-        for prefix in [1, 11, 17, 18, 19, 20, 21] {
+        for prefix in [1, 11, 17, 18, 19, 20, 21, 22, 23] {
             let revision = format!("standalone-{prefix:03}");
             let path = temp.path().join(format!("{revision}.sqlite"));
             let pool = legacy_file(&path).await;
@@ -1191,6 +1247,7 @@ mod tests {
                 "021-codex-bindings",
                 "022-codex-profile",
                 "023-human-event-request",
+                "024-start-request-links",
             ]
         );
         drop(connection);

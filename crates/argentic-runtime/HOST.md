@@ -1624,12 +1624,21 @@ request IDs strictly after its cursor. Refresh from the beginning to pick up
 new Starts inserted before that cursor. Rust callers can use
 `Host::runs_page` or the original `Host::runs`.
 
+The host checks the Start key, source, delivery ID and receipt against
+their retained records before returning an inventory entry. If a record
+disagrees, `ready` and paged `runs` omit that entry. The optional
+`unavailableRuns` counts omitted entries on this page. Follow the cursor
+even if the page contains no visible runs. Unpaged `runs` and a direct
+lookup of an inconsistent key fail with `CORRELATION`. A displaced key
+cannot be reused to start a second run. Keep the affected data directory
+for diagnosis and inspect other runs by their own keys.
+
 When you know the original Start key, `lookupRun` reads it directly by
 `requestId`. It returns the same page shape with zero or one matching run
 and `nextPage: null`. A missing key stays available for a future Start.
-This read also works after shutdown and across restarts. It checks neither
-entry equivalence nor the current approval policy. To establish that the
-original Start carried a specific entry, retry that Start exactly.
+This read also works after shutdown and across restarts. To check a
+specific input message and current approval policy, retry the original
+Start exactly while the host is accepting commands.
 Rust callers can use `Host::lookup_run`.
 
 Use `activeRuns` before `shutdown` or `quit`. It returns
@@ -2526,7 +2535,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-023` revision and the records in
+requests. The DDL, the `standalone-024` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -2560,14 +2569,27 @@ indexes human clock tickets by request so a page can check its own
 approvals without scanning unrelated clock events. Embedders can install
 the [optional request index](assets/schema/human_event_request.sql) in
 their own migration.
+
+Revision `standalone-024` keeps a separate [Start key index](assets/schema/start_request_links.sql)
+and checks the original delivery when looking up a run. A delivery ID
+claimed by a retained Start remains reserved if a registry row goes missing.
+An exact retry compares the initial message and receipt with the event
+journal and its retained record. Upgrading preserves
+the keys present in the old file. The index cannot reconstruct a key that
+was already changed consistently in all copies before the upgrade.
+
 Close the host and back up the entire data directory. Restore a backup if the target
 version cannot read the retained runs, including their document editions.
 For compatible runs the following transaction discards the observation
-index, executor diagnostics and Codex bindings. Clients will need fresh snapshots.
+index, executor diagnostics, Start key links and Codex bindings. Clients will need fresh snapshots.
 Run it before either of the older downgrade procedures below.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS engine_start_claimed_delivery;
+DROP INDEX IF EXISTS engine_start_displaced_keys;
+DROP TRIGGER IF EXISTS engine_start_request_link_insert;
+DROP TABLE IF EXISTS engine_start_request_links;
 DROP INDEX IF EXISTS engine_flow030_human_event_request_v1;
 DROP TABLE IF EXISTS engine_codex_thread_bindings;
 DROP TABLE IF EXISTS engine_executor_failures;
@@ -2591,7 +2613,7 @@ DROP TRIGGER engine_change_quarantine;
 DROP TRIGGER engine_change_stop_resolution;
 DROP VIEW engine_run_change_input;
 DROP TABLE engine_run_changes;
-DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures', '021-codex-bindings', '022-codex-profile', '023-human-event-request');
+DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures', '021-codex-bindings', '022-codex-profile', '023-human-event-request', '024-start-request-links');
 UPDATE argentic_schema_revision SET revision='standalone-017';
 COMMIT;
 ```

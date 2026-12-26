@@ -332,6 +332,9 @@ pub struct Ready {
     /// Number of retained Stops needing operator attention, across all pages.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub quarantined_stops: u32,
+    /// Inconsistent Start records withheld from the first inventory page.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unavailable_runs: u32,
     /// Currently available source.
     pub source: EngineSourceRevision,
     /// First page of previously retained Starts.
@@ -386,7 +389,7 @@ pub struct Drained {
     pub drained: bool,
 }
 
-fn is_zero(value: &u32) -> bool {
+pub(super) fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
@@ -729,17 +732,21 @@ mod tests {
 
     #[test]
     fn interruption_echoes_request_and_delivery_ids() {
-        let replies: Vec<_> = include_str!("../../tests/fixtures/host-replies.jsonl")
-            .lines()
-            .collect();
+        let replies = include_str!("../../tests/fixtures/host-replies.jsonl");
         let commands = include_str!("../../tests/fixtures/host-commands.jsonl");
-        for (command_index, reply_index) in [(1, 13), (6, 14)] {
-            let command: Command =
-                serde_json::from_str(commands.lines().nth(command_index).unwrap()).unwrap();
-            assert_eq!(
-                command.interrupted().to_line().unwrap(),
-                replies[reply_index]
-            );
+        for op in ["start", "deliver"] {
+            let line = commands
+                .lines()
+                .find(|line| serde_json::from_str::<Value>(line).unwrap()["op"] == op)
+                .expect("command fixture");
+            let command: Command = serde_json::from_str(line).unwrap();
+            let expected = replies
+                .lines()
+                .find(|line| {
+                    serde_json::from_str::<Value>(line).unwrap()["interrupted"]["op"] == op
+                })
+                .expect("interruption fixture");
+            assert_eq!(command.interrupted().to_line().unwrap(), expected);
         }
     }
 }

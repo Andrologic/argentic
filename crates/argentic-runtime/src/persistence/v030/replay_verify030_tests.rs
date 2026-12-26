@@ -782,6 +782,153 @@ async fn work_result_alone_requires_a_settled_start_and_handoff() {
 }
 
 #[tokio::test]
+async fn replay_binds_native_start_keys_to_the_request_and_its_entry() {
+    let (_directory, path, _) = fixture().await;
+    mutate(&path, "DROP TRIGGER engine_start030_immutable;
+        DROP TRIGGER engine_start030_entry_immutable;
+        DROP TRIGGER engine_start030_entry_retained;
+        UPDATE engine_start030_requests SET request_json=json_set(request_json,
+          '$.requestId','request','$.profile','macro-agsdl-030-v1','$.associations',json('{}')),
+          capture_json=json_set(capture_json,'$.registryJson','{\"format\":\"macro-agsdl-registry/030\"}')").await;
+    assert!(verify_path030(&path, "system", "invocation").await.ok);
+    for (sql, field) in [
+        ("UPDATE engine_start030_requests SET request_id='other'", "start.requestId"),
+        ("UPDATE engine_start030_requests SET request_id='',request_json=json_set(request_json,'$.requestId','')", "start.requestId"),
+        ("UPDATE engine_start030_requests SET request_json=json_remove(request_json,'$.requestId')", "start.requestId"),
+        ("UPDATE engine_start030_requests SET request_json=json_remove(request_json,'$.requestId','$.profile','$.associations')", "start.requestId"),
+        ("UPDATE engine_start030_requests SET request_json=json_set(request_json,'$.requestId',null)", "start.request"),
+        ("UPDATE engine_start030_requests SET request_json=json_set(request_json,'$.profile','other')", "start.profile"),
+        ("UPDATE engine_start030_requests SET request_json=json_remove(request_json,'$.entry.deliveryId')", "start.entry.deliveryId"),
+        ("UPDATE engine_start030_requests SET request_json=json_set(request_json,'$.entry.deliveryId','other')", "start.entry.deliveryId"),
+        ("UPDATE engine_start030_entries SET delivery_id='other'", "start.entry.deliveryId"),
+        ("UPDATE engine_start030_entries SET delivery_id=' '; UPDATE engine_start030_requests SET request_json=json_set(request_json,'$.entry.deliveryId',' ')", "start.entry.deliveryId"),
+        ("DELETE FROM engine_start030_entries", "start.entry.deliveryId"),
+        ("DELETE FROM engine_start030_entries; UPDATE engine_start030_requests SET request_json=json_remove(request_json,'$.entry.deliveryId')", "start.entry.deliveryId"),
+        ("UPDATE engine_start030_requests SET request_json=json_set(request_json,'$.entry',null)", "start.entry.deliveryId"),
+        ("DROP TABLE engine_start030_entries;
+          CREATE TABLE engine_start030_entries(delivery_id TEXT, system_id TEXT);
+          INSERT INTO engine_start030_entries VALUES('delivery','system'),('extra','system')", "start.entry.deliveryId"),
+        ("DROP TABLE engine_start030_entries", "start.entry.deliveryId"),
+    ] {
+        let changed = path.with_extension("changed");
+        std::fs::copy(&path, &changed).unwrap();
+        mutate(&changed, sql).await;
+        let verdict = verify_path030(&changed, "system", "invocation").await;
+        assert_eq!(verdict.divergence.map(|d| d.field).as_deref(), Some(field), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn replay_checks_the_independent_start_link_and_preserves_earlier_schemas() {
+    let (_directory, path, event) = fixture().await;
+    mutate(
+        &path,
+        "DROP TRIGGER engine_start030_immutable;
+        UPDATE engine_start030_requests SET request_json=json_set(request_json,
+          '$.requestId','request','$.profile','macro-agsdl-030-v1','$.associations',json('{}'));
+        CREATE TABLE argentic_schema_revision(revision TEXT NOT NULL);
+        INSERT INTO argentic_schema_revision VALUES ('standalone-023')",
+    )
+    .await;
+    assert!(verify_path030(&path, "system", "invocation").await.ok);
+    mutate(
+        &path,
+        "UPDATE argentic_schema_revision SET revision='standalone-024'",
+    )
+    .await;
+    let verdict = verify_path030(&path, "system", "invocation").await;
+    assert_eq!(verdict.divergence.unwrap().field, "start.requestLink");
+    mutate(
+        &path,
+        include_str!("../../../assets/schema/start_request_links.sql"),
+    )
+    .await;
+    mutate(
+        &path,
+        "INSERT INTO engine_start030_requests
+        SELECT 'other', json_set(request_json,'$.requestId','other','$.entry.deliveryId','another'),
+          'second', invocation_id, snapshot_id, capture_epoch, capture_json, receipt_json
+        FROM engine_start030_requests WHERE system_id='system'",
+    )
+    .await;
+    assert!(
+        verify_path030_with_work(&path, "system", "invocation")
+            .await
+            .ok
+    );
+    // External hosts may install the links without the standalone ledger.
+    let external = path.with_extension("external");
+    std::fs::copy(&path, &external).unwrap();
+    mutate(&external, "DROP TABLE argentic_schema_revision").await;
+    assert!(verify_path030(&external, "system", "invocation").await.ok);
+    mutate(
+        &external,
+        "DROP TRIGGER engine_start_request_link_retained;
+        DELETE FROM engine_start_request_links WHERE system_id='system'",
+    )
+    .await;
+    let verdict = verify_path030(&external, "system", "invocation").await;
+    assert_eq!(verdict.divergence.unwrap().field, "start.requestLink");
+    // The target is intact but a second request now claims its key.
+    mutate(&path, "UPDATE engine_start030_requests SET request_json=json_set(request_json,'$.requestId','request')
+        WHERE system_id='second'").await;
+    let verdict = verify_path030(&path, "system", "invocation").await;
+    assert_eq!(verdict.divergence.unwrap().field, "start.requestLink");
+    // Swap both keys and their JSON copies, leaving both deliveries untouched.
+    mutate(&path, "UPDATE engine_start030_requests SET request_id='temporary' WHERE system_id='system';
+        UPDATE engine_start030_requests SET request_id='request' WHERE system_id='second';
+        UPDATE engine_start030_requests SET request_id='other',request_json=json_set(request_json,'$.requestId','other')
+        WHERE system_id='system'").await;
+    let verdict = verify_path030(&path, "system", "invocation").await;
+    assert_eq!(verdict.divergence.unwrap().field, "start.requestLink");
+    let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    assert!(!restart_history_matches(&mut db, &event.identity)
+        .await
+        .unwrap());
+    assert!(!restart_history_with_clocks(
+        &mut db,
+        &event.identity,
+        &BTreeSet::new(),
+        &BTreeMap::new()
+    )
+    .await
+    .unwrap());
+    assert_eq!(
+        compare_snapshot(&mut db, "system", "invocation")
+            .await
+            .unwrap_err(),
+        "start.requestLink"
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn replay_still_accepts_minimal_external_history_before_the_entry_registry() {
+    let (_directory, path, _) = fixture().await;
+    mutate(&path, "DROP TRIGGER engine_start030_immutable;
+        DROP TRIGGER engine_start030_record_entry;
+        DROP TABLE engine_start030_entries;
+        UPDATE engine_start030_requests SET request_json=json_remove(request_json,'$.entry.deliveryId')").await;
+    assert!(verify_path030(&path, "system", "invocation").await.ok);
+    // Without a registry, retained native metadata still requires both keys.
+    mutate(
+        &path,
+        "UPDATE engine_start030_requests SET request_json=json_set(request_json,
+        '$.profile','macro-agsdl-030-v1','$.associations',json('{}'))",
+    )
+    .await;
+    let verdict = verify_path030(&path, "system", "invocation").await;
+    assert_eq!(verdict.divergence.unwrap().field, "start.requestId");
+    mutate(&path, "UPDATE engine_start030_requests SET request_json=json_set(request_json,'$.requestId','request')").await;
+    let verdict = verify_path030(&path, "system", "invocation").await;
+    assert_eq!(verdict.divergence.unwrap().field, "start.entry.deliveryId");
+    mutate(&path, "UPDATE engine_start030_requests SET request_json=json_set(request_json,'$.entry.deliveryId','delivery')").await;
+    assert!(verify_path030(&path, "system", "invocation").await.ok);
+}
+
+#[tokio::test]
 async fn minimal_pending_uncertain_and_handoff_settled_are_consistent() {
     let (_directory, path, _) = fixture().await;
     assert!(verify_path030(&path, "system", "invocation").await.ok);

@@ -121,7 +121,8 @@ async fn seed_inventory(pool: &SqlitePool, capture: &StartCapture030, count: i64
     .await
     .unwrap();
     sqlx::query("INSERT INTO engine_start030_requests
-        SELECT system_id,'{}',system_id,invocation_id,snapshot_id,epoch,
+        SELECT system_id,json_object('requestId',system_id,'source',json(source_json),'profile','macro-agsdl-030-v1',
+            'associations',json('{}'),'entry',null),system_id,invocation_id,snapshot_id,epoch,
         json_set(?,'$.identity',json_object('systemStartId',system_id,'flowInvocationId',invocation_id,'snapshotId',snapshot_id,'epoch',epoch)),
         json_object('identity',json_object('systemStartId',system_id,'flowInvocationId',invocation_id,'snapshotId',snapshot_id,'epoch',epoch),'enter',null)
         FROM engine_flow030_runs WHERE system_id LIKE 'run-%'")
@@ -415,6 +416,41 @@ async fn reopen_flow_ms(path: &Path, identity: &FlowIdentity030, last_event: &st
         pool.close().await;
     })
     .await
+}
+
+#[tokio::test]
+async fn inventory_pages_advance_even_when_every_receipt_on_the_page_is_withheld() {
+    let f = Fixture::new(WAIT);
+    let host = f.open().await.unwrap();
+    let started = host.start("seed".into(), entry(), false).await.unwrap();
+    host.shutdown(std::slice::from_ref(
+        &started.receipt.identity.system_start_id,
+    ))
+    .await
+    .unwrap();
+    seed_inventory(&host.pool, &started.capture, 101).await;
+    sqlx::raw_sql(
+        "DROP TRIGGER engine_start030_immutable;
+         UPDATE engine_start030_requests SET receipt_json='{}' WHERE request_id<='run-0099';",
+    )
+    .execute(&host.pool)
+    .await
+    .unwrap();
+    let first = host.runs_page(None).await.unwrap();
+    assert!(first.runs.is_empty());
+    assert_eq!(first.unavailable_runs, 100);
+    assert_eq!(first.next_page.as_deref(), Some("run-0099"));
+    let second = host.runs_page(first.next_page.as_deref()).await.unwrap();
+    assert_eq!(second.unavailable_runs, 0);
+    assert_eq!(second.next_page, None);
+    assert_eq!(second.runs.len(), 2);
+    assert_eq!(second.runs[0].request_id, "run-0100");
+    assert_eq!(second.runs[1].request_id, "seed");
+    assert_eq!(host.runs().await.unwrap_err().code, "CORRELATION");
+    assert_eq!(
+        host.lookup_run("run-0099").await.unwrap_err().code,
+        "CORRELATION"
+    );
 }
 
 #[tokio::test]

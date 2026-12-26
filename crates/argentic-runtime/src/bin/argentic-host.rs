@@ -23,6 +23,7 @@ async fn ready(host: &Host) -> persistence::Result<Reply> {
         ready: true,
         shutdown_started: host.shutdown_started(),
         quarantined_stops: host.quarantined_stops(),
+        unavailable_runs: page.unavailable_runs,
         source: host.source().await,
         runs: page.runs,
         runs_next_page: page.next_page,
@@ -79,6 +80,7 @@ async fn execute(
         }
         Command::LookupRun { request_id } => CommandResult::RunsPage(RunInventoryPage {
             runs: host.lookup_run(&request_id).await?.into_iter().collect(),
+            unavailable_runs: 0,
             next_page: None,
         }),
         Command::ActiveRuns {} => CommandResult::ActiveRuns(ActiveRunsResult {

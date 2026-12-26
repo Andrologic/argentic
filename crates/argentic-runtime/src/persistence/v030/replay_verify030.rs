@@ -17,7 +17,7 @@ use std::{
 /// Host evidence still requires its own verifier, even when replay succeeds.
 const fn limits(work: &'static str) -> [&'static str; 7] {
     [
-        "031-032: Start delivery registry and UI intents",
+        "031-032: cross-run Start delivery uniqueness and UI intents (the current Start is compared with retained key and delivery records when available)",
         "033/035: native owner fencing, generation lifecycle, handoff and no-admission authentication (only settlement correlation is checked)",
         "034: engine_flow030_preparations, engine_flow030_occurrence_provenance",
         work,
@@ -242,14 +242,30 @@ struct CaptureRead {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StartRead {
+    #[serde(default, deserialize_with = "present_id")]
+    request_id: Option<String>,
+    #[serde(default, deserialize_with = "present_id")]
+    profile: Option<String>,
     source: Value,
     entry: Option<EntryRead>,
+    #[serde(flatten)]
+    metadata: BTreeMap<String, serde::de::IgnoredAny>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EntryRead {
+    #[serde(default, deserialize_with = "present_id")]
+    delivery_id: Option<String>,
     message_json: String,
 }
+
+// The earliest replay fixtures omit keys. Explicit null is never a key.
+fn present_id<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StartReceiptRead {
@@ -562,6 +578,125 @@ async fn verify_with_approval_tail(
         })
 }
 
+async fn verify_start_keys(
+    db: &mut SqliteConnection,
+    system: &str,
+    key: &str,
+    request: &StartRead,
+    registry: &Value,
+) -> Result<()> {
+    // Historical minimal records have only source and entry, and no captured
+    // registry. Removing requestId from a native request must not opt it out.
+    let minimal = request.request_id.is_none()
+        && request.profile.is_none()
+        && request.metadata.is_empty()
+        && (registry.is_null() || registry.as_object().is_some_and(|map| map.is_empty()));
+    if crate::persistence::opaque(key).is_err()
+        || (!minimal && request.request_id.as_deref() != Some(key))
+    {
+        return Err(mismatch(
+            "start.requestId",
+            "retained request key",
+            "missing or different key",
+        ));
+    }
+
+    // External hosts may predate 031 or use their own migration ledger.
+    let (entries, records_entries, links, versioned): (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='engine_start030_entries'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='engine_start030_record_entry'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='engine_start_request_links'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='argentic_schema_revision')",
+    )
+    .fetch_one(&mut *db)
+    .await
+    .map_err(storage)?;
+    if !minimal
+        && (versioned || links || request.profile.is_some())
+        && request.profile.as_deref() != Some("macro-agsdl-030-v1")
+    {
+        return Err(mismatch(
+            "start.profile",
+            "native Start profile",
+            "missing or different profile",
+        ));
+    }
+    if links {
+        let bound: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM engine_start_request_links WHERE system_id=? AND request_id=?)",
+        )
+        .bind(system)
+        .bind(key)
+        .fetch_one(&mut *db)
+        .await
+        .map_err(storage)?;
+        if !bound {
+            return Err(mismatch(
+                "start.requestLink",
+                "original Start key",
+                "missing or different link",
+            ));
+        }
+        crate::persistence::start030::check_request_key(db, key)
+            .await
+            .map_err(|error| {
+                if error.code == "STORAGE" {
+                    storage(error)
+                } else {
+                    mismatch("start.requestLink", "unique Start key", "displaced request")
+                }
+            })?;
+    } else if versioned {
+        let revision: String = sqlx::query_scalar("SELECT revision FROM argentic_schema_revision")
+            .fetch_one(&mut *db)
+            .await
+            .map_err(storage)?;
+        if revision
+            .strip_prefix("standalone-")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 24)
+        {
+            return Err(mismatch(
+                "start.requestLink",
+                "Start key registry",
+                "missing table",
+            ));
+        }
+    }
+
+    let delivery = request
+        .entry
+        .as_ref()
+        .and_then(|entry| entry.delivery_id.as_deref());
+    let invalid_delivery = || {
+        mismatch(
+            "start.entry.deliveryId",
+            "matching Start delivery",
+            "missing or different delivery",
+        )
+    };
+    if delivery.is_some_and(|id| crate::persistence::opaque(id).is_err())
+        || (request.entry.is_some() && delivery.is_none() && (entries || !minimal))
+        || (!entries && (records_entries || links || versioned))
+    {
+        return Err(invalid_delivery());
+    }
+    if entries {
+        // A replayed file may no longer enforce the one-row-per-system constraint.
+        let retained: Vec<String> = sqlx::query_scalar(
+            "SELECT delivery_id FROM engine_start030_entries WHERE system_id=? LIMIT 2",
+        )
+        .bind(system)
+        .fetch_all(db)
+        .await
+        .map_err(storage)?;
+        if retained.as_slice() != delivery.as_slice() {
+            return Err(invalid_delivery());
+        }
+    }
+    Ok(())
+}
+
 async fn verify_flow(
     db: &mut SqliteConnection,
     system: &str,
@@ -609,7 +744,7 @@ async fn verify_flow(
                 format!("{e:?}"),
             ),
         })?;
-    let start = sqlx::query("SELECT snapshot_id,capture_epoch,capture_json,request_json,receipt_json FROM engine_start030_requests WHERE system_id=? AND invocation_id=?")
+    let start = sqlx::query("SELECT request_id,snapshot_id,capture_epoch,capture_json,request_json,receipt_json FROM engine_start030_requests WHERE system_id=? AND invocation_id=?")
         .bind(system).bind(invocation).fetch_optional(&mut *db).await.map_err(storage)?
         .ok_or_else(|| mismatch("start.capture", "stored capture", Value::Null))?;
     let capture_json: String = start.try_get("capture_json").map_err(storage)?;
@@ -649,6 +784,14 @@ async fn verify_flow(
         .map(|raw| parse("start.registry", raw))
         .transpose()?
         .unwrap_or(Value::Null);
+    verify_start_keys(
+        db,
+        system,
+        start.try_get("request_id").map_err(storage)?,
+        &request,
+        &registry,
+    )
+    .await?;
     crate::capture::verify_model_overrides(&plan, &registry).map_err(|_| {
         mismatch(
             "start.modelOverrides",
