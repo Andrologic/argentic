@@ -2,7 +2,7 @@
 //! neither this module nor its inputs are an IPC contract.
 use super::{
     decimal,
-    dto::{EngineSourceRevision, EngineStartRequest, EngineVersions},
+    dto::{EngineEntry, EngineSourceRevision, EngineStartRequest, EngineVersions},
     failure,
     flow030::{FlowEvent030, FlowEventKind030, FlowIdentity030, FlowPlan030, FlowReceipt030},
     flow_store030::{self, Apply030, Authority030, StoreError030},
@@ -154,7 +154,12 @@ pub fn validate_capture(
     }
     if let Some(entry) = &request.entry {
         opaque(&entry.delivery_id)?;
-        validate_json(&entry.message_json)?;
+        if let Err(error) = validate_json(&entry.message_json) {
+            // A scalar at the nesting limit fails the durable parser before
+            // we can check the recipient in the new Start transaction.
+            check_message_depth(&entry.message_json, false)?;
+            return Err(error);
+        }
     }
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let source_json = serde_json::to_string(&capture.source)?;
@@ -205,24 +210,34 @@ pub fn validate_capture(
     Ok(plan)
 }
 
-/// ENTRY does not go through route preparation: apply its approval depth
-/// limit before the commit, so a new start is refused instead of the approval
-/// failing after it. Retries of a committed start do not repeat this check.
-fn validate_entry_depth(request: &EngineStartRequest, plan: &FlowPlan030) -> Result<()> {
-    if let (Some(entry), Some(address)) = (&request.entry, &plan.entry) {
+fn check_message_depth(message: &str, approval: bool) -> Result<()> {
+    if argentic_core::message_depth_excess(message, approval).is_some() {
+        let limit = argentic_core::MAX_SOURCE_JSON_DEPTH;
+        return Err(failure(
+            "INPUT_LIMIT",
+            "/entry/messageJson",
+            &format!(
+                "Entry messages allow at most {} levels of JSON nesting, or {} for an approval.",
+                limit - 1,
+                limit - 2
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// ENTRY bypasses route preparation. Apply the recipient's depth limit
+/// during preflight and before a new Start commits, after resolving any
+/// content references. A retry of a committed Start skips this check.
+pub(crate) fn validate_entry_depth(entry: &EngineEntry, plan: &FlowPlan030) -> Result<()> {
+    if let Some(address) = &plan.entry {
         let approval = plan
             .message_recipient(address)
             .is_some_and(|step| step.r#type == "approval");
         let message = plan
             .entry_message(&entry.message_json)
             .map_err(|error| failure(&error.code, &error.pointer, &error.message))?;
-        if argentic_core::message_depth_excess(&message, approval).is_some() {
-            return Err(failure(
-                "INPUT_LIMIT",
-                "/entry/messageJson",
-                "Entry message is too deep for the recipient",
-            ));
-        }
+        check_message_depth(&message, approval)?;
     }
     Ok(())
 }
@@ -389,7 +404,9 @@ async fn start_linked_with_outcome<A: StartAuthority030, H: StartIntentHook + ?S
     }
     // After the second lookup, so a concurrent commit of the same request id
     // reports its key conflict first; before the first write of a new run.
-    validate_entry_depth(request, &plan)?;
+    if let Some(entry) = &request.entry {
+        validate_entry_depth(entry, &plan)?;
+    }
     authority
         .bind_capture_tx(&mut tx, request, &capture)
         .await?;

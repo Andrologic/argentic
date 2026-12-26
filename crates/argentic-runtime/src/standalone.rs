@@ -1407,7 +1407,18 @@ impl Host {
         entry: Option<&EngineEntry>,
         allowed_harnesses: &BTreeSet<String>,
     ) -> std::result::Result<api::PreflightReport, PreflightError> {
-        Ok(self.prepare(entry, allowed_harnesses).await?.result)
+        let result = self.prepare(entry, allowed_harnesses).await?.result;
+        if let (Some(entry), Some(plan)) = (entry, &result.compilation.compiled_plan_json) {
+            let plan = serde_json::from_str(plan.as_str())?;
+            if let Err(error) = start030::validate_entry_depth(entry, &plan) {
+                return Err(PreflightError {
+                    failure: Box::new(error),
+                    edition: Some(plan.versions.contract),
+                    report: Some(Box::new(result.compilation)),
+                });
+            }
+        }
+        Ok(result)
     }
     /// Idempotent native Start. The private adapter retains real source/policy
     /// guards and delegates ownership and commit acknowledgement to the session.
@@ -2453,33 +2464,50 @@ mod tests {
                 ),
             })
         };
-        let error = host
-            .start("deep".into(), entry(127), false)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "INPUT_LIMIT", "{error:?}");
+        for depth in [127, 128] {
+            let entry = entry(depth);
+            let refusal = host.preflight(entry.as_ref(), false).await.unwrap_err();
+            assert_eq!(refusal.edition(), Some("agsdl-0.3.0"));
+            let error = host.start("deep".into(), entry, false).await.unwrap_err();
+            for failure in [refusal.failure(), &error] {
+                assert_eq!(failure.code, "INPUT_LIMIT", "{failure:?}");
+                assert_eq!(failure.pointer, "/entry/messageJson");
+                assert!(!failure.message.contains("item"));
+            }
+        }
         assert!(host.active_runs().await.unwrap().is_empty());
         assert!(host.runs().await.unwrap().is_empty());
 
-        let started = host.start("fits".into(), entry(126), false).await.unwrap();
+        let boundary = entry(126);
+        host.preflight(boundary.as_ref(), false).await.unwrap();
+        let started = host
+            .start("deep".into(), boundary.clone(), false)
+            .await
+            .unwrap();
         let id = started.receipt.identity.system_start_id.clone();
         let scope = persistence::public030::HumanScope030 {
             system_start_id: id.clone(),
             source: started.capture.source.clone(),
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while host
-                .humans(scope.clone(), None)
-                .await
-                .unwrap()
-                .requests
-                .is_empty()
-            {
+        let request = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let mut page = host.humans(scope.clone(), None).await.unwrap();
+                if let Some(request) = page.requests.pop() {
+                    break request;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("the 126-level message opens its approval");
+        let persistence::public030::HumanContent030::Approval {
+            message, choices, ..
+        } = request.content
+        else {
+            panic!("expected an approval");
+        };
+        assert_eq!(message, boundary.unwrap().message_json);
+        assert!(choices.iter().any(|key| key == "yes"));
         host.shutdown(&[id]).await.unwrap();
         host.close().await.unwrap();
     }

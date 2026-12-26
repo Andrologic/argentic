@@ -111,6 +111,36 @@ async fn start_refuses_ill_shaped_sources_and_dangling_entry_references_before_a
 }
 
 #[tokio::test]
+async fn preflight_and_start_bound_resolved_content_at_the_composed_approval() {
+    let temp = source(true);
+    let path = temp.path().join("source.json");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // The short reference expands to 127 levels under resources/guide/value.
+    // The approval would add a 128th level around the resolved message.
+    let mut value = json!("private content");
+    for _ in 0..124 {
+        value = Value::Array(vec![value]);
+    }
+    doc["content"]["catalog"]["value"] = value;
+    std::fs::write(path, doc.to_string()).unwrap();
+    let mut host = Process::open(temp.path(), POLICY, true).await;
+    let raw = json!({"resources":{"guide":{"ref":"catalog"}}}).to_string();
+    let entry = json!({"deliveryId":"entry","messageJson":raw});
+    for request in [
+        json!({"op":"preflight","entry":entry}),
+        json!({"op":"start","requestId":"review","entry":entry}),
+    ] {
+        let reply = host.send(request).await;
+        assert_eq!(reply["error"]["code"], "INPUT_LIMIT", "{reply}");
+        assert_eq!(reply["error"]["pointer"], "/entry/messageJson");
+        assert!(!reply.to_string().contains("private content"));
+    }
+    assert_eq!(host.result(json!({"op":"runs"})).await, json!([]));
+    host.result(json!({"op":"quit","approved":[]})).await;
+    assert!(host.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn initial_approval_resolves_content_and_preserves_delivery_provenance_after_reopen() {
     for composed in [false, true] {
         let temp = source(composed);
