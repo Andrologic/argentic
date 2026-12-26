@@ -132,6 +132,13 @@ démarrage. L’hôte vérifie les deux occurrences et l’absence de remise,
 de réservation, de consommation et d’échec. Un message déjà confié à un
 agent en cours d’exécution ne peut pas être renvoyé par cette reprise.
 
+Si l’agent termine pendant la pause, la conversation n’a plus de travail
+courant. Les éléments déjà en file peuvent suivre le dernier résultat
+différé après `resumeRun`. La reprise exige le point de restauration de ce
+travail et vérifie que chaque élément appartient à la même instance, dans
+l’ordre du journal. Une inversion de deux éléments suffit à interrompre
+l’exécution.
+
 Pour les approbations AgSDL 0.7, une transaction unique enregistre la
 prise en charge, le reçu de remise et l’heure de départ du délai. En cas
 de coupure avant sa validation, la demande reste en file. Un ancien

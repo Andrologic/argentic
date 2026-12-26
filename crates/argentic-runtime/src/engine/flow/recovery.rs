@@ -554,18 +554,33 @@ async fn prepared_recipient(
         .map_err(super::store_error)?)
 }
 
-/// A restored checkpoint can have additional batch members behind the
-/// current, never-admitted Start. Queue order is bound by the journal replay.
+/// A queue normally follows a current, never-admitted Start. Pause can
+/// instead leave it behind the last completed, checkpointed agent while
+/// routing that result is deferred. Journal replay binds the queue order.
 /// No Start, steer or previous admission may belong to a queued activation.
 pub(crate) async fn prepared_queue(
     db: &mut SqliteConnection,
     state: &FlowState030,
     session: &InstanceState030,
+    deferred_result: Option<&str>,
 ) -> Result<bool> {
     let Some(head) = state
         .activations
         .iter()
-        .find(|a| session.current.as_ref() == Some(&a.id))
+        .find(|a| match session.current.as_deref() {
+            Some(current) => a.id == current,
+            None => {
+                state.paused
+                    && deferred_result == Some(a.id.as_str())
+                    && a.phase == "deferred"
+                    && !a.physical
+                    && a.stop_effect_id.is_none()
+                    && matches!(
+                        a.result,
+                        Some(crate::persistence::flow030::WorkResultRecord030::Completed { .. })
+                    )
+            }
+        })
     else {
         return Ok(false);
     };
