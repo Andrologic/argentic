@@ -265,6 +265,7 @@ impl Output {
                         }
                         self.initialized = true;
                     }
+                    "assistant" => usage.claude_message(&frame["message"]),
                     "result" => {
                         if !self.initialized {
                             return Err(malformed());

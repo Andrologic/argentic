@@ -56,6 +56,11 @@ Codex rend un coût global partiel si Claude Code a déclaré un montant.
 Les tentatives réseau et le budget propres à Argentic restent évalués sur
 les seules activations Argentic.
 
+La couverture décrit ce que le harnais a pu observer. Certains adaptateurs
+de fournisseur résument un détail de cache absent par zéro. Une valeur
+de cache nulle dans ces flux ne prouve donc pas à elle seule une absence
+de mise en cache chez le fournisseur.
+
 Chaque total contient le nombre d’admissions dans `activations` et trois
 décomptes disjoints. Le champ `status` du détail reprend les mêmes états.
 
@@ -99,8 +104,16 @@ dollar le plus proche, avec arrondi supérieur à mi-chemin. Par exemple,
 Argentic. Ces mesures ne garantissent pas le montant facturé. Le coût
 reste inconnu pour Argentic et Codex.
 
-Claude Code et OpenCode peuvent renvoyer uniquement des zéros quand le
-fournisseur omet les compteurs. Dans ce cas les jetons restent inconnus.
+Claude Code et OpenCode peuvent remplacer un compteur principal absent
+par zéro. Pour ces deux harnais, si toutes les observations d’entrée ou
+de sortie d’une activation valent zéro, ce compteur reste inconnu.
+Les autres mesures sont conservées. Si une seule étape présente cette
+lacune, le sous-total connu garde une couverture partielle. Cette règle
+prudente s’applique aussi à un tour réellement silencieux.
+Une mesure intermédiaire de Claude Code peut signaler une lacune dans
+le bilan global. Ces mesures ne sont jamais ajoutées une seconde fois.
+Pour Codex, une estimation locale de la taille du contexte ne constitue
+pas une observation de la consommation du modèle.
 OpenCode peut aussi produire un coût nul en l’absence de tarif connu.
 Argentic traite ce montant comme inconnu. Pour Claude Code, une lacune
 ou une baisse du montant cumulé impose de retrouver une référence avant
@@ -119,5 +132,7 @@ d’échec reconnu peut contribuer à un sous-total sans valider la réponse.
 
 Des activations et des appels peuvent s’exécuter en parallèle. La somme
 de leurs durées peut dépasser la durée écoulée du workflow.
+Lors d’un arrêt, l’hôte laisse jusqu’à 100 ms à l’écriture finale d’un
+harnais externe. Si la base reste occupée, la mesure peut manquer.
 Le rapport exclut les messages, les arguments d’outils, les réponses et
 les identifiants externes de tentative ou de conversation.

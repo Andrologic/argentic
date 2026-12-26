@@ -1,6 +1,6 @@
 //! Read-only measurements of admitted work in one captured flow.
 use super::{api, digest, failure, Host, Result, StartCapture030};
-use crate::engine::usage::Counts;
+use crate::engine::usage::{Counts, TokenGaps};
 use futures::TryStreamExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -281,6 +281,8 @@ struct External {
     elapsed_ms: u64,
     partial: bool,
     cost_partial: bool,
+    #[serde(default)]
+    token_gaps: TokenGaps,
 }
 
 #[derive(Default)]
@@ -319,7 +321,10 @@ impl Journal {
                 self.closed = true;
             }
             ("claude-code" | "opencode" | "codex", 1, "harness.workUsage") if sequence == 0 => {
-                self.external(serde_json::from_str(entry.usage.get()).ok()?)?;
+                self.external(
+                    serde_json::from_str(entry.usage.get()).ok()?,
+                    harness != "codex",
+                )?;
                 self.closed = true;
             }
             _ => return None,
@@ -354,7 +359,7 @@ impl Journal {
         Some(())
     }
 
-    fn external(&mut self, row: External) -> Option<()> {
+    fn external(&mut self, row: External, cli: bool) -> Option<()> {
         let counts = match (row.input_tokens, row.output_tokens) {
             (Some(input), Some(output)) if row.samples > 0 => Some(
                 Counts {
@@ -382,14 +387,30 @@ impl Journal {
             return None;
         }
         let m = &mut self.metrics;
-        m.tokens(counts);
+        // Older CLI journals can contain a synthetic zero on one side of
+        // a real response. Preserve the measured side independently. Codex
+        // records deltas where zero is meaningful.
+        let input = counts.filter(|c| !cli || c.input != 0);
+        let output = counts.filter(|c| !cli || c.output != 0);
+        m.input_tokens.add(input.map(|c| c.input));
+        m.output_tokens.add(output.map(|c| c.output));
+        m.cache_read_tokens.add(input.and_then(|c| c.read));
+        m.cache_creation_tokens.add(input.and_then(|c| c.write));
+        m.reasoning_tokens.add(output.and_then(|c| c.reasoning));
+        let gaps = row.token_gaps;
+        m.input_tokens.incomplete |= gaps.input;
+        m.output_tokens.incomplete |= gaps.output;
+        m.cache_read_tokens.incomplete |= gaps.input || gaps.read;
+        m.cache_creation_tokens.incomplete |= gaps.input || gaps.write;
+        m.reasoning_tokens.incomplete |= gaps.output || gaps.reasoning;
         if row.partial {
             m.tokens(None);
         }
         m.samples.add(Some(row.samples));
         m.elapsed_ms.add(Some(row.elapsed_ms));
         m.cost_nano_usd.add(row.cost_nano_usd);
-        m.cost_nano_usd.incomplete |= row.cost_partial;
+        m.cost_nano_usd.incomplete |=
+            row.cost_partial || (cli && (input.is_none() || output.is_none()));
         Some(())
     }
 
@@ -418,7 +439,7 @@ impl Journal {
             }
         }
         let incomplete = !self.closed || self.gap || self.inconsistent;
-        if incomplete || m.input_tokens.value.is_none() {
+        if incomplete || (native && m.input_tokens.value.is_none()) {
             m.tokens(None);
         }
         m.samples.incomplete |= incomplete;
@@ -435,7 +456,7 @@ impl Journal {
             UsageStatus::Inconsistent
         } else if self.next == 0 {
             UsageStatus::Missing
-        } else if incomplete || m.input_tokens.incomplete {
+        } else if incomplete || m.input_tokens.incomplete || m.output_tokens.incomplete {
             UsageStatus::Partial
         } else {
             UsageStatus::Complete

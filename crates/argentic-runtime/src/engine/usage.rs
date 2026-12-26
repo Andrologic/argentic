@@ -1,6 +1,7 @@
 //! Best-effort measurements for adapters with a native provider loop.
 //! The journal is observational. Its availability never decides a turn.
 use super::runtime::AgentWork030;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -27,21 +28,20 @@ impl Counts {
     }
 
     fn add(self, sample: Self) -> Option<Self> {
+        // A missing breakdown on a later step must not erase a known subtotal.
+        // The enclosing input and output sums also bound these components.
+        fn subtotal(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+            match (a, b) {
+                (Some(a), Some(b)) => a.checked_add(b),
+                _ => a.or(b),
+            }
+        }
         Some(Self {
             input: self.input.checked_add(sample.input)?,
             output: self.output.checked_add(sample.output)?,
-            read: self
-                .read
-                .zip(sample.read)
-                .and_then(|(a, b)| a.checked_add(b)),
-            write: self
-                .write
-                .zip(sample.write)
-                .and_then(|(a, b)| a.checked_add(b)),
-            reasoning: self
-                .reasoning
-                .zip(sample.reasoning)
-                .and_then(|(a, b)| a.checked_add(b)),
+            read: subtotal(self.read, sample.read),
+            write: subtotal(self.write, sample.write),
+            reasoning: subtotal(self.reasoning, sample.reasoning),
         })
     }
 
@@ -78,11 +78,24 @@ impl Counts {
     }
 }
 
+/// Per-counter gaps inside a single work's collected samples. Older rows
+/// only carried the overall partial flag.
+#[derive(Default, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct TokenGaps {
+    pub input: bool,
+    pub output: bool,
+    pub read: bool,
+    pub write: bool,
+    pub reasoning: bool,
+}
+
 /// A host duration, optional exact token counters and costs reported by
 /// the harness. A missing measurement must never turn into a reported zero.
 #[derive(Default, Debug)]
 pub(crate) struct ReportedUsage {
     totals: Option<Counts>,
+    gaps: TokenGaps,
     cost_nano_usd: Option<u64>,
     samples: u64,
     pub partial: bool,
@@ -92,6 +105,11 @@ pub(crate) struct ReportedUsage {
 impl ReportedUsage {
     pub fn record(&mut self, counts: Option<Counts>, cost: Option<u64>) {
         self.samples = self.samples.saturating_add(1);
+        if let Some(sample) = counts {
+            self.gaps.read |= sample.read.is_none();
+            self.gaps.write |= sample.write.is_none();
+            self.gaps.reasoning |= sample.reasoning.is_none();
+        }
         let next = counts.and_then(|sample| match self.totals {
             Some(totals) => totals.add(sample),
             None => Some(sample),
@@ -105,6 +123,32 @@ impl ReportedUsage {
             self.cost_partial = true;
         }
         self.cost_nano_usd = total_cost.or(self.cost_nano_usd);
+    }
+
+    fn record_cli(&mut self, counts: Option<Counts>, cost: Option<u64>) {
+        // Both CLIs fill an absent primary counter with zero. This also
+        // happens for just one side of an otherwise measured response.
+        // Keep the other side and any nonzero observations from prior steps.
+        if let Some(sample) = counts {
+            self.gaps.input |= sample.input == 0;
+            self.gaps.output |= sample.output == 0;
+            self.cost_partial |= sample.input == 0 || sample.output == 0;
+        }
+        self.record(counts, cost);
+    }
+
+    pub fn claude_message(&mut self, message: &Value) {
+        // The terminal summary can silently omit an internal call. Look
+        // for its input evidence without adding intermediate counts. Output
+        // can still be zero at this point, even when reported at the end.
+        if message["type"] == "message" && message["usage"]["input_tokens"].as_u64().is_none() {
+            if message["usage"].is_object() {
+                self.gaps.input = true;
+                self.cost_partial = true;
+            } else {
+                self.missed_attempt();
+            }
+        }
     }
 
     pub fn claude(&mut self, result: &Value, previous_cost: &mut Option<u64>) {
@@ -128,7 +172,7 @@ impl ReportedUsage {
             (Some(now), Some(then)) if now < then => None,
             _ => total,
         };
-        self.record(counts, change);
+        self.record_cli(counts, change);
     }
 
     pub fn missed_attempt(&mut self) {
@@ -138,7 +182,7 @@ impl ReportedUsage {
 
     pub fn opencode(&mut self, step: &Value) {
         let tokens = &step["tokens"];
-        self.record(
+        self.record_cli(
             Counts::cli(
                 tokens,
                 &tokens["cache"]["read"],
@@ -161,6 +205,7 @@ impl ReportedUsage {
             "costNanoUsd":self.cost_nano_usd,
             "elapsedMs":u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             "samples":self.samples,
+            "tokenGaps":self.gaps,
             "partial":partial || self.partial,
             "costPartial":partial || self.cost_partial,
         }})
@@ -200,7 +245,12 @@ impl Measurement {
         let failure = tokio::select! {
             biased;
             result = write => match result { Ok(_) => return, Err(_) => "writeFailed" },
-            _ = cancel.cancelled() => "cancelled",
+            // Stop can arrive after a completed provider step. Let this same
+            // insert finish, with a short bound even for a locked database.
+            _ = async {
+                cancel.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } => "cancelled",
             _ = tokio::time::sleep(Duration::from_secs(1)) => "writeTimeout",
         };
         super::diagnostics::report(json!({

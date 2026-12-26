@@ -166,6 +166,60 @@ fn independent_counter_coverage_across_harnesses_and_missing_admissions() {
 }
 
 #[test]
+fn cli_zero_fallbacks_and_omitted_breakdowns_keep_independent_coverage() {
+    use crate::engine::usage::ReportedUsage;
+    use std::time::Duration;
+
+    let mut usage = ReportedUsage::default();
+    usage.opencode(&json!({"tokens":{
+        "input":0, "output":9, "reasoning":0, "cache":{"read":0, "write":0}
+    }}));
+    let (status, m) = read("opencode", &[(0, usage.entry(Duration::ZERO, false))]);
+    assert_eq!(status, UsageStatus::Partial);
+    verify(m.input_tokens, None, Unknown);
+    verify(m.cache_read_tokens, None, Unknown);
+    verify(m.output_tokens, Some("9"), Complete);
+    usage.opencode(&json!({"tokens":{
+        "input":12, "output":0, "reasoning":0, "cache":{"read":2, "write":1}
+    }}));
+    let (status, m) = read("opencode", &[(0, usage.entry(Duration::ZERO, false))]);
+    assert_eq!(status, UsageStatus::Partial);
+    verify(m.input_tokens, Some("15"), Partial);
+    verify(m.cache_read_tokens, Some("2"), Partial);
+    verify(m.output_tokens, Some("9"), Partial);
+
+    let mut usage = ReportedUsage::default();
+    let mut cost = Some(0);
+    let mut step = json!({"usage":{"input_tokens":3,"output_tokens":5,
+        "output_tokens_details":{"thinking_tokens":2},
+        "cache_read_input_tokens":0,"cache_creation_input_tokens":0},"total_cost_usd":0.001});
+    usage.claude(&step, &mut cost);
+    step["usage"]["output_tokens_details"] = Value::Null;
+    usage.claude(&step, &mut cost);
+    let (status, m) = read("claude-code", &[(0, usage.entry(Duration::ZERO, false))]);
+    assert_eq!(status, UsageStatus::Complete);
+    verify(m.reasoning_tokens, Some("2"), Partial);
+    verify(m.output_tokens, Some("10"), Complete);
+    usage.claude_message(&json!({"type":"message","id":"missing"}));
+    let (status, m) = read("claude-code", &[(0, usage.entry(Duration::ZERO, false))]);
+    assert_eq!(status, UsageStatus::Partial);
+    verify(m.input_tokens, Some("6"), Partial);
+    verify(m.cost_nano_usd, Some("1000000"), Partial);
+
+    // Older rows had no tokenGaps. Codex deltas can legitimately be zero.
+    let mut old = external();
+    old["usage"].as_object_mut().unwrap().remove("tokenGaps");
+    old["usage"]["outputTokens"] = json!(0);
+    let (status, m) = read("claude-code", &[(0, old.clone())]);
+    assert_eq!(status, UsageStatus::Partial);
+    verify(m.input_tokens, Some("12"), Complete);
+    verify(m.output_tokens, None, Unknown);
+    let (status, m) = read("codex", &[(0, old)]);
+    assert_eq!(status, UsageStatus::Complete);
+    verify(m.output_tokens, Some("0"), Complete);
+}
+
+#[test]
 fn external_interruption_retains_elapsed_time_and_distinguishes_zero_from_unknown() {
     let mut row = external();
     row["usage"]["costNanoUsd"] = Value::Null;

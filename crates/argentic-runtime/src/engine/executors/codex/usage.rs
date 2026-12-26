@@ -61,10 +61,20 @@ impl InstanceUsage {
     }
 
     fn observe(&mut self, value: &Value) {
+        // Local context recomputation can publish an estimated last total
+        // against a completely empty cumulative counter before the first
+        // provider response. It neither consumes a sample nor fills a gap.
+        if estimate_only(&value["last"]) {
+            return;
+        }
         let Some(total) = counts(&value["total"]) else {
+            self.awaiting = true;
             self.usage.partial = true;
             return;
         };
+        if self.previous.is_none() && total.input == 0 && total.output == 0 {
+            return;
+        }
         if self.previous == Some(total) {
             return;
         }
@@ -74,6 +84,9 @@ impl InstanceUsage {
         };
         let Some(advance) = advance else {
             // A stale event cannot reset a high watermark, even after a gap.
+            // Until this turn advances again, a later activation cannot own
+            // the entire delta since our last known good measurement.
+            self.awaiting = true;
             self.usage.partial = true;
             return;
         };
@@ -92,6 +105,12 @@ impl InstanceUsage {
     }
 }
 
+fn estimate_only(raw: &Value) -> bool {
+    raw["inputTokens"].as_u64() == Some(0)
+        && raw["outputTokens"].as_u64() == Some(0)
+        && raw["totalTokens"].as_u64().unwrap_or(0) > 0
+}
+
 fn counts(raw: &Value) -> Option<Counts> {
     let counts = Counts {
         input: raw["inputTokens"].as_u64()?,
@@ -106,7 +125,7 @@ fn counts(raw: &Value) -> Option<Counts> {
     .checked()?;
     // At context saturation Codex can synthesize only totalTokens. Its
     // zero-valued breakdown is not evidence of an observed free response.
-    if counts.input == 0 && counts.output == 0 && raw["totalTokens"].as_u64().unwrap_or(0) > 0 {
+    if estimate_only(raw) {
         return None;
     }
     Some(counts)
@@ -140,6 +159,52 @@ mod tests {
         json!({"threadId":"thread","turnId":"turn","tokenUsage":{
             "total":counts(input,output), "last":counts(last,1)
         }})
+    }
+
+    #[test]
+    fn estimated_context_does_not_create_a_free_response() {
+        let ledger = Ledger::default();
+        let key = ("system".into(), "instance".into());
+        let mut estimate = usage(0, 0, 0);
+        estimate["tokenUsage"]["last"]["outputTokens"] = json!(0);
+        estimate["tokenUsage"]["last"]["totalTokens"] = json!(10_000);
+        ledger.turn(&key);
+        ledger.observe(&key, "thread", "turn", &estimate);
+        ledger.observe(&key, "thread", "turn", &usage(10, 4, 10));
+        let first = ledger.finish(&key).entry(Duration::ZERO, false);
+        assert_eq!(first["usage"]["inputTokens"], 10);
+        assert_eq!(first["usage"]["samples"], 1);
+        assert_eq!(first["usage"]["partial"], false);
+        ledger.turn(&key);
+        ledger.observe(&key, "thread", "turn", &estimate);
+        let empty = ledger.finish(&key).entry(Duration::ZERO, false);
+        assert!(empty["usage"]["inputTokens"].is_null());
+        assert_eq!(empty["usage"]["samples"], 0);
+        assert_eq!(empty["usage"]["partial"], true);
+    }
+
+    #[test]
+    fn invalid_tail_of_a_turn_cannot_be_charged_to_the_next_activation() {
+        let mut invalid = usage(20, 8, 10);
+        invalid["tokenUsage"]["total"]["cachedInputTokens"] = json!(21);
+        for bad in [invalid, usage(8, 3, 4)] {
+            let ledger = Ledger::default();
+            let key = ("system".into(), "instance".into());
+            ledger.turn(&key);
+            ledger.observe(&key, "thread", "turn", &usage(10, 4, 10));
+            ledger.observe(&key, "thread", "turn", &bad);
+            let initial = ledger.finish(&key).entry(Duration::ZERO, false);
+            assert_eq!(initial["usage"]["inputTokens"], 10);
+            assert_eq!(initial["usage"]["partial"], true);
+            ledger.turn(&key);
+            let mut last = usage(24, 10, 4);
+            last["tokenUsage"]["last"]["outputTokens"] = json!(2);
+            ledger.observe(&key, "thread", "turn", &last);
+            let next = ledger.finish(&key).entry(Duration::ZERO, false);
+            assert_eq!(next["usage"]["inputTokens"], 4);
+            assert_eq!(next["usage"]["outputTokens"], 2);
+            assert_eq!(next["usage"]["partial"], true);
+        }
     }
 
     #[test]

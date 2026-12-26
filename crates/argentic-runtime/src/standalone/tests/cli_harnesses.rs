@@ -568,6 +568,14 @@ async fn cli_error_routes_do_not_silently_replace_a_shared_conversation() {
             "prompt":failure,"onError":"recover","next":[]});
         steps["recover"] = json!({"type":"agent","agent":"worker","instance":next,
             "prompt":prompt,"next":[]});
+        // "shared" is a name. Exercise the implicit shared selector as well.
+        if kind == OpenCode {
+            for step in steps.as_object_mut().unwrap().values_mut() {
+                if step["instance"] == "shared" {
+                    step.as_object_mut().unwrap().remove("instance");
+                }
+            }
+        }
         let f = Fixture::new(&doc.to_string());
         let host = f
             .open()
@@ -687,18 +695,19 @@ async fn submitted_cli_results_need_correlated_success_and_screened_output() {
 
 #[tokio::test]
 async fn stopping_a_cli_agent_joins_the_process_and_retires_its_tool_server() {
-    let mut doc = workflow(ClaudeCode);
+    for kind in [ClaudeCode, OpenCode] {
+        stop_cli_agent(kind).await;
+    }
+}
+
+async fn stop_cli_agent(kind: CliHarness030) {
+    let mut doc = workflow(kind);
     doc["flow"]["steps"]["read"]["prompt"] = json!("Wait here");
     let f = Fixture::new(&doc.to_string());
-    let config = peer(&f, ClaudeCode);
+    let config = peer(&f, kind);
     let ready = config.executable.as_ref().unwrap().with_extension("ready");
-    let host = f
-        .open()
-        .await
-        .unwrap()
-        .with_cli(ClaudeCode, config)
-        .unwrap();
-    let run = start_cli(&host, &[ClaudeCode]).await;
+    let host = f.open().await.unwrap().with_cli(kind, config).unwrap();
+    let run = start_cli(&host, &[kind]).await;
     until(async || {
         std::fs::read(&ready)
             .ok()
@@ -716,6 +725,24 @@ async fn stopping_a_cli_agent_joins_the_process_and_retires_its_tool_server() {
     .unwrap();
     let state = finish(&host, &run).await;
     assert_eq!(state["verdict"], "cancelled", "{state}");
+    let report = host
+        .usage(&api::RuntimeProjectionQuery030 {
+            system_start_id: run.receipt.identity.system_start_id.clone(),
+            source: run.capture.source.clone(),
+            snapshot_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.totals.partial, "1");
+    let m = &report.totals.metrics;
+    assert!(m.elapsed_ms.value.is_some());
+    if kind == OpenCode {
+        assert_eq!(m.input_tokens.value.as_deref(), Some("14"));
+        assert_eq!(m.output_tokens.value.as_deref(), Some("9"));
+        assert_eq!(m.input_tokens.coverage, usage::UsageCoverage::Partial);
+    } else {
+        assert_eq!(m.input_tokens.coverage, usage::UsageCoverage::Unknown);
+    }
     assert!(!std::process::Command::new("/bin/kill")
         .arg("-0")
         .arg(pid.to_string())

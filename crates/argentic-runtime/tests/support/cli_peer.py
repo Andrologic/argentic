@@ -92,6 +92,12 @@ if "Transient retry" in data or "Foreign retry" in data:
     emit(type="retry", sessionID=session, messageID="m2" if "Foreign retry" in data else "m1",
          attempt=2, nextRetryAt=1770000000000, error={"message": "retry detail"})
 if "Wait here" in data:
+    if not claude:
+        emit(type="step_finish", sessionID=session, part=dict(
+            sessionID=session, messageID="m1", reason="tool-calls",
+            tokens=dict(input=12, output=6, reasoning=3, cache=dict(read=2, write=0))))
+        emit(type="step_start", sessionID=session, part=dict(sessionID=session, messageID="m2"))
+        rpc("tools/list")
     Path(__file__).with_suffix(".ready").write_text(json.dumps([os.getpid(), str(home), server["url"]]))
     time.sleep(120)
 if "Use skill" in data:
