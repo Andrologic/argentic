@@ -93,7 +93,12 @@ async fn execute(
             let wait = Duration::from_millis(wait_ms.unwrap_or(25_000));
             CommandResult::Changes(Box::new(host.subscribe(query, after).next(wait).await?))
         }
-        Command::Usage { query } => CommandResult::Usage(Box::new(host.usage(&query).await?)),
+        Command::Usage {
+            query,
+            continuation,
+        } => CommandResult::Usage(Box::new(
+            host.usage_page(&query, continuation.as_ref()).await?,
+        )),
         Command::Capacity {} => CommandResult::Capacity(Box::new(host.capacity())),
         Command::Capabilities {} => CommandResult::Capabilities(CapabilitiesResult {
             harnesses: host.session_capabilities(),

@@ -34,7 +34,7 @@
 pub mod stdio;
 /// Read-only usage and timing reports for a captured run.
 pub mod usage;
-pub use usage::UsageReport;
+pub use usage::{UsageContinuation, UsageReport};
 
 use crate::{
     agsdl_host_argentic030::session::{prepare_resume, SessionResume},

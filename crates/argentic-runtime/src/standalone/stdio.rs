@@ -1,7 +1,7 @@
 use super::{
     ActivationSession, ArgenticResponse, ArgenticSessionCheckpoint, ChangeCursor, ChangePage,
     HostCapacity, ReplayReport, RunInventoryEntry, RunInventoryPage, RunRecord,
-    SessionCapabilities, UsageReport,
+    SessionCapabilities, UsageContinuation, UsageReport,
 };
 use crate::{
     api::{
@@ -91,6 +91,9 @@ pub enum Command {
     Usage {
         /// Captured run identity.
         query: RuntimeProjectionQuery030,
+        /// Previous usage page's nextPage. Start over on CONFLICT.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        continuation: Option<UsageContinuation>,
     },
     /// Sample host admission slots, agent demand and occupancy.
     Capacity {},
@@ -183,7 +186,9 @@ impl Command {
                 None,
                 None,
             ),
-            Self::Usage { query } => (Operation::Usage, Some(&query.system_start_id), None, None),
+            Self::Usage { query, .. } => {
+                (Operation::Usage, Some(&query.system_start_id), None, None)
+            }
             Self::Verify { query } => (Operation::Verify, Some(&query.system_start_id), None, None),
             Self::Capacity {} => (Operation::Capacity, None, None, None),
             Self::Capabilities {} => (Operation::Capabilities, None, None, None),

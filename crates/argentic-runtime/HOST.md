@@ -2331,8 +2331,11 @@ successful native shutdown; dropping the host is not a Stop receipt.
 
 Send `{"op":"usage","query":…}` with the same query as `inspect`. The
 [usage guide](../../docs/usage.md) covers counters, confidence and groupings.
-The first 100 activations have individual details. The totals cover all
-admitted activations in one SQLite snapshot. Unknown counters stay null.
+Each page includes up to 100 activation details. Pass `nextPage` back as
+`continuation` with the original query until `nextPage` is absent. On
+`CONFLICT`, discard the pages and start over. The aggregate totals on each
+page already cover **all** admissions in that snapshot. Never add totals
+across pages. Unknown counters stay null.
 The report only attributes amounts supplied by the harness. A missing cost
 does not mean a free request. A usage notification can precede settlement.
 

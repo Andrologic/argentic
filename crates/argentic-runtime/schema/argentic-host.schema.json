@@ -1014,6 +1014,17 @@
             "query"
           ],
           "properties": {
+            "continuation": {
+              "description": "Previous usage page's nextPage. Start over on CONFLICT.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/UsageContinuation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "op": {
               "type": "string",
               "enum": [
@@ -5089,6 +5100,36 @@
         }
       ]
     },
+    "UsageContinuation": {
+      "description": "A position in one run's complete usage report. Restart at page one on `CONFLICT`, including when telemetry advanced without a flow transition.",
+      "type": "object",
+      "required": [
+        "cursor",
+        "offset",
+        "scope"
+      ],
+      "properties": {
+        "cursor": {
+          "description": "Opaque fingerprint of the ordered details, flow revision and position.",
+          "type": "string"
+        },
+        "offset": {
+          "description": "Number of admissions already returned.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "scope": {
+          "description": "Captured run, source and snapshot.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeProjectionScope030"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "UsageCoverage": {
       "description": "Whether a counter covers all applicable observations in this snapshot.",
       "oneOf": [
@@ -5272,7 +5313,7 @@
       ],
       "properties": {
         "activations": {
-          "description": "First 100 admissions in ascending activation ID order.",
+          "description": "Up to 100 admissions in ascending activation ID order.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/ActivationUsage"
@@ -5300,8 +5341,19 @@
           }
         },
         "detailsTruncated": {
-          "description": "Further admissions were included only in the totals.",
+          "description": "Further admissions contribute to the totals beyond this page.",
           "type": "boolean"
+        },
+        "nextPage": {
+          "description": "Pass this value unchanged to `Host::usage_page` for the next details.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UsageContinuation"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "revision": {
           "description": "Flow revision at read time. Telemetry can advance independently.",

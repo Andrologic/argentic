@@ -72,6 +72,15 @@ async fn configured_host_limits_are_observable_and_idempotent_at_capacity() {
     let usage = host.result(json!({"op":"usage","query":scope})).await;
     assert_eq!(usage["scope"]["snapshotId"], identity["snapshotId"]);
     assert_eq!(usage["totals"]["activations"], "0");
+    assert!(usage.get("nextPage").is_none());
+    let bad_cursor = host
+        .send(json!({
+            "op":"usage", "query":scope,
+            "continuation":{"scope":usage["scope"],"cursor":"expired","offset":100}
+        }))
+        .await;
+    assert_eq!(bad_cursor["error"]["code"], "CONFLICT", "{bad_cursor}");
+    assert_eq!(bad_cursor["error"]["pointer"], "continuation");
     assert_eq!(
         usage["totals"]["metrics"]["inputTokens"]["coverage"],
         "unknown"
