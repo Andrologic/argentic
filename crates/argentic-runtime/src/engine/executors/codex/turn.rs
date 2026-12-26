@@ -66,10 +66,9 @@ impl CodexExecutor030 {
                 key,
                 instructions,
                 approval_policy,
-                steer.as_deref().filter(|context| {
-                    self.config.retain_codex_bindings
-                        && context.document["contract"] == argentic_core::AGSDL_070
-                }),
+                steer
+                    .as_deref()
+                    .filter(|_| self.config.retain_codex_bindings),
             ),
         )
         .await

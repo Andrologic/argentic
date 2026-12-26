@@ -309,6 +309,7 @@ async fn incomplete_or_misbound_external_receipts_prevent_any_adoption() {
              FROM engine_flow030_work_admissions LIMIT 1"),
         (None,
             "INSERT INTO engine_codex_thread_bindings
+             (system_id,invocation_id,activation_id,instance_id,thread_digest,binding_digest)
              SELECT system_id,invocation_id,activation_id,'foreign',zeroblob(32),zeroblob(32)
              FROM engine_flow030_work_admissions LIMIT 1"),
         (None,

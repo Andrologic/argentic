@@ -4,6 +4,9 @@ use argentic_runtime::{
 };
 #[path = "host_restart/admission.rs"]
 mod admission;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "host_restart/codex_bindings.rs"]
+mod codex_bindings;
 #[path = "support/mock_chat.rs"]
 mod mock_chat;
 #[path = "host_restart/native_hold.rs"]

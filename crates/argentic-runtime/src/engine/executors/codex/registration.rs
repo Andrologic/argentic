@@ -87,7 +87,12 @@ impl HarnessAdapter030 for CodexAdapter030 {
     }
 
     fn supports_host_approval(&self) -> bool {
-        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        // Workflow approvals run in the host, including with a read-only
+        // Codex profile. Native tool requests keep their separate checks.
+        cfg!(all(
+            any(target_os = "macos", target_os = "linux"),
+            target_arch = "aarch64"
+        ))
     }
     fn supports_mcp_equipment(&self) -> bool {
         true

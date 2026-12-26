@@ -2440,7 +2440,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-021` revision and the records in
+requests. The DDL, the `standalone-022` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -2465,9 +2465,11 @@ of an answer reserved for delivery, and the opening of private MCP prompts.
 It refreshes observers of existing requests during the upgrade. Revision
 `standalone-020` stores an executor failure category when available.
 Revision `standalone-021` records run-scoped digests of new Codex threads
-in resumable AgSDL 0.7.0 runs. This prevents a fresh instance from accepting
-a previously used thread after a restart. No native handle can be recovered
-from the binding table. Finish any such run before downgrading.
+in resumable AgSDL 0.7.0 runs. Revision `standalone-022` checks new threads
+across all runs sharing this host database, even without automatic recovery.
+It preserves and checks earlier digests. A duplicate fails before the first
+turn on the reused thread. No native handle can be recovered from the binding
+table. Finish any such run before downgrading.
 Close the host and back up the entire data directory. Restore a backup if the target
 version cannot read the retained runs, including their document editions.
 For compatible runs the following transaction discards the observation
@@ -2498,7 +2500,7 @@ DROP TRIGGER engine_change_quarantine;
 DROP TRIGGER engine_change_stop_resolution;
 DROP VIEW engine_run_change_input;
 DROP TABLE engine_run_changes;
-DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures', '021-codex-bindings');
+DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures', '021-codex-bindings', '022-codex-profile');
 UPDATE argentic_schema_revision SET revision='standalone-017';
 COMMIT;
 ```
@@ -2787,8 +2789,8 @@ checks, correlation, idempotency barrier and post-commit readback.
 Codex supports 0.167.x on macOS ARM64 and Linux ARM64. The exact 0.171.0
 release also supports the read-only profile with private login on both
 platforms. The same profile supports 0.180.0 on macOS ARM64 only.
-Documents combining Codex and approval steps require macOS
-ARM64. The standalone JSON-lines operator supports Codex, Claude Code, OpenCode
+Authored flow approvals run on the host on both platforms. This grants no
+additional Codex tool permissions. The standalone JSON-lines operator supports Codex, Claude Code, OpenCode
 and Argentic with their respective opt-ins. Direct host calls and network content
 fetches are unavailable. The Rust `Host` builder accepts
 `with_mcp_http` and `with_mcp_secrets`; Codex agent equipment and Argentic MCP
