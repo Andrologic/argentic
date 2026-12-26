@@ -1,5 +1,5 @@
 use super::{
-    ActivationSession, ArgenticResponse, ChangeCursor, ChangePage, RunInventoryEntry,
+    ActivationSession, ArgenticResponse, ChangeCursor, ChangePage, HostCapacity, RunInventoryEntry,
     RunInventoryPage, RunRecord, SessionCapabilities, UsageReport,
 };
 use crate::{
@@ -76,6 +76,8 @@ pub enum Command {
         /// Captured run identity.
         query: RuntimeProjectionQuery030,
     },
+    /// Sample host admission slots, agent demand and occupancy.
+    Capacity {},
     /// List adapter capabilities and the allowed harnesses for this host.
     Capabilities {},
     /// Inspect the local session for an agent activation.
@@ -163,6 +165,7 @@ impl Command {
                 None,
             ),
             Self::Usage { query } => (Operation::Usage, Some(&query.system_start_id), None, None),
+            Self::Capacity {} => (Operation::Capacity, None, None, None),
             Self::Capabilities {} => (Operation::Capabilities, None, None, None),
             Self::Session {
                 system_start_id, ..
@@ -239,6 +242,8 @@ pub enum Operation {
     Subscribe,
     /// Read the retained usage report.
     Usage,
+    /// Read host capacity and agent demand.
+    Capacity,
     /// List adapter capabilities.
     Capabilities,
     /// Inspect an activation session.
@@ -364,7 +369,10 @@ fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
 
     let fields = ["systemStartId", "requestId", "deliveryId"];
     let cases: [(&[Operation], &[&str]); 5] = [
-        (&[Preflight, Runs, Capabilities, Shutdown, Quit], &[]),
+        (
+            &[Preflight, Runs, Capacity, Capabilities, Shutdown, Quit],
+            &[],
+        ),
         (&[Start], &["requestId"]),
         (
             &[
@@ -474,6 +482,8 @@ pub enum CommandResult {
     Changes(Box<ChangePage>),
     /// Measurements and coverage by agent, harness and model.
     Usage(Box<UsageReport>),
+    /// Capacity sampled at command execution.
+    Capacity(Box<HostCapacity>),
     /// Static session profiles and operator opt-ins.
     Capabilities(CapabilitiesResult),
     /// Activation and its assigned session.
@@ -632,6 +642,7 @@ mod tests {
             json!({"result":{"response":{"text":"done","finishedBy":"other","results":{}}}}),
             json!({"result":{"response":{"text":"done","finishedBy":"submit","results":{"n":1}}}}),
             json!({"result":{"response":null,"text":"done"}}),
+            json!({"interrupted":{"op":"capacity","outcome":"uncertain","systemStartId":"sys"}}),
             json!({"interrupted":{"op":"usage","outcome":"uncertain"}}),
             json!({"interrupted":{"op":"response","outcome":"uncertain"}}),
             json!({"interrupted":{"op":"subscribe","outcome":"uncertain"}}),

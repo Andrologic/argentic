@@ -250,6 +250,8 @@ receipt IDs, revisions and cursors as opaque.
 | `read_argentic_response` | Run and activation IDs | Accepted turn's text, finish mode and named results for Argentic, Claude Code or OpenCode |
 | `read_argentic_publication_intents`, `read_agent_mcp_http_intents` | Run ID | Unsettled publication or HTTP intent records |
 | `with_max_in_flight_starts`, `with_max_active_runs`, `with_max_active_work_per_run`, `with_delivery_backlog_limits` | Positive admission, work or backlog limits | Configured host |
+| `with_limits`, `with_agent_limits` | Host or agent concurrency policy before Start | Configured host |
+| `capacity`, `agent_capacity` | No arguments | Process-local slots and queue counters |
 | `with_harnesses`, `with_argentic`, `with_cli`, `with_codex_auth_file` | Harness registry, Argentic configuration, CLI kind and configuration or native auth-file path | Configured host |
 | `with_mcp_secrets`, `with_mcp_http`, `with_agent_mcp_questions`, `with_argentic_publication_reports`, `with_argentic_session_checkpoints` | Secret provider, endpoint authorizer, report channel or explicit checkpoint opt-in | Configured host |
 
@@ -1389,6 +1391,46 @@ per response. It repeats the request with the returned cursor after
 flushing each page. On reconnection supply the last cursor the consumer
 has applied. Interrupting this proxy only detaches its subscription.
 
+## Concurrency and delivery limits
+
+Pass `--limits FILE` when starting either a server or a stdio host.
+`argentic-host --limits-schema` prints the [configuration schema](schema/host-limits.schema.json).
+Every limit is optional. This example allows four live runs and three agents
+at a time. Two of those agents can use the shared group.
+
+```json
+{
+  "maxInFlightStarts": 2,
+  "maxActiveRuns": 4,
+  "maxActiveWorkPerRun": 3,
+  "deliveryBacklog": {"messages": 100, "bytes": 1048576},
+  "agents": {
+    "global": 3,
+    "harnesses": {"codex": 1},
+    "groups": {
+      "shared": {"limit": 2, "harnesses": ["codex", "argentic"]}
+    }
+  }
+}
+```
+
+An optional `models` array narrows a group to exact model names in the
+captured plan. Each reservation occupies all matching groups. Use public
+labels for groups. The [scheduling guide](../../docs/scheduling.md)
+explains queue order, overlap and uncertain termination.
+
+`capacity` returns the available Start and run slots (null if unbounded),
+the per-run ceiling, and `agents` counters. These can change immediately.
+No provider request is made. Read `runs` and `inspect` for durable state.
+Limits belong to the host. A client cannot raise them or enable a harness.
+
+On restart with `--limits` or `Host::with_limits`, the host checks the
+number of recovery candidates and prior physical handoffs before changing
+owners. A lower run or work ceiling can produce `RUN_CAPACITY`. Raise the
+indicated ceiling and reopen with the same restart options. This check is
+conservative and precedes individual eligibility checks. The original Rust
+setters still support adopting in Start order and interrupting excess runs.
+
 ## Integrating over stdio
 
 Build or install the binary as shown in [Build and open](#build-and-open). Start the host
@@ -1527,6 +1569,7 @@ snapshot identities, human request ids, revisions or decisions.
 {"op":"usage","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
 {"op":"subscribe","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT},"after":CURSOR_OBJECT,"waitMs":25000}
 {"op":"capabilities"}
+{"op":"capacity"}
 {"op":"session","systemStartId":"SYSTEM","activationId":"ACTIVATION"}
 {"op":"response","systemStartId":"SYSTEM","activationId":"ACTIVATION"}
 {"op":"humans","scope":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}

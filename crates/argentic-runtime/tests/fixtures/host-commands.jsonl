@@ -18,3 +18,4 @@
 {"op":"capabilities"}
 {"activationId":"activation","op":"session","systemStartId":"sys"}
 {"op":"usage","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}}
+{"op":"capacity"}

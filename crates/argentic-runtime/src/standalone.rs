@@ -90,6 +90,8 @@ mod sessions;
 pub use crate::harness::SessionCapabilities;
 pub use sessions::{ActivationSession, SessionCheckpointStatus, SessionResponseStatus};
 
+mod limits;
+pub use limits::{DeliveryBacklogLimits, HostCapacity, HostLimits};
 mod observation;
 mod recovery;
 pub use observation::{
@@ -509,6 +511,7 @@ pub struct Host {
     context: HostContext,
     shutdown_complete: Arc<AtomicBool>,
     start_slots: Option<Arc<Semaphore>>,
+    protect_recovery_capacity: bool,
     quarantined: u32,
     durable_waits: bool,
 }
@@ -992,6 +995,7 @@ impl Host {
             context,
             shutdown_complete: Arc::new(AtomicBool::new(false)),
             start_slots: None,
+            protect_recovery_capacity: false,
             quarantined: 0,
             durable_waits: resume.is_some(),
         })?;
@@ -1038,7 +1042,9 @@ impl Host {
         let lease = self.engine.start_lease().await?;
         let mut prepared = Vec::new();
         let supervisors = &self.engine.flow030().supervisors;
-        for rowid in recovery::candidate_rowids(&self.pool).await? {
+        let candidates = recovery::candidate_rowids(&self.pool).await?;
+        self.check_recovery_limits(&candidates).await?;
+        for rowid in candidates {
             // No supervisor starts until this batch is complete. Once full,
             // the remaining runs will be interrupted by the final sweep.
             if supervisors.check_active_capacity().is_err() {
@@ -1436,6 +1442,7 @@ impl Host {
             context: self.context.clone(),
             shutdown_complete: self.shutdown_complete.clone(),
             start_slots: None,
+            protect_recovery_capacity: self.protect_recovery_capacity,
             quarantined: self.quarantined,
             durable_waits: self.durable_waits,
         };

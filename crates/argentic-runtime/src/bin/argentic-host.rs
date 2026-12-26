@@ -3,7 +3,7 @@
 use argentic_runtime::{
     harness::{CliConfig030, CliHarness030},
     persistence::{self, dto::EngineStopRequest},
-    standalone::{stdio::*, Host, HostOptions},
+    standalone::{stdio::*, Host, HostLimits, HostOptions},
 };
 use std::{collections::BTreeSet, future::Future, io, path::PathBuf, time::Duration};
 use tokio::{
@@ -79,6 +79,7 @@ async fn execute(
             CommandResult::Changes(Box::new(host.subscribe(query, after).next(wait).await?))
         }
         Command::Usage { query } => CommandResult::Usage(Box::new(host.usage(&query).await?)),
+        Command::Capacity {} => CommandResult::Capacity(Box::new(host.capacity())),
         Command::Capabilities {} => CommandResult::Capabilities(CapabilitiesResult {
             harnesses: host.session_capabilities(),
             allowed_harnesses: allowed.clone(),
@@ -146,14 +147,52 @@ fn load_config<T: serde::de::DeserializeOwned>(
     })
 }
 
+fn limits_schema() -> serde_json::Value {
+    // Embedders may register custom harness names, while this executable
+    // provides exactly these adapters. Validate the same schema we publish.
+    let mut schema = serde_json::json!(schemars::schema_for!(HostLimits));
+    let names = serde_json::json!({"enum": ["argentic", "codex", "claude-code", "opencode"]});
+    let definitions = &mut schema["definitions"];
+    definitions["AgentLimits"]["properties"]["harnesses"]["propertyNames"] = names.clone();
+    let group = &mut definitions["AgentGroupLimit"]["properties"]["harnesses"];
+    group["minItems"] = 1.into();
+    group["items"] = names;
+    schema
+}
+
+fn load_limits(path: &std::path::Path) -> Result<HostLimits, Box<dyn std::error::Error>> {
+    let source = std::fs::read_to_string(path)?;
+    // Reject duplicate keys, including duplicates inside maps where
+    // serde would otherwise silently keep only the last ceiling.
+    let value = argentic_core::durable_json::value(&source)
+        .map_err(|_| "Invalid limits configuration. Use unique JSON keys.")?;
+    let validator = jsonschema::validator_for(&limits_schema())
+        .map_err(|_| "Invalid built-in limits schema")?;
+    if !validator.is_valid(&value) {
+        return Err("Invalid limits configuration. See --limits-schema.".into());
+    }
+    serde_json::from_str(&source).map_err(|error| {
+        format!(
+            "Invalid limits configuration at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+        .into()
+    })
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == ["--limits-schema"] {
+        println!("{}", serde_json::to_string_pretty(&limits_schema())?);
+        return Ok(());
+    }
     if args == ["--schema"] {
         println!("{}", serde_json::to_string_pretty(&schema())?);
         return Ok(());
     }
     if args.is_empty() || args.iter().any(|a| a == "--help") {
-        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--serve] [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE] [--claude-code-config FILE] [--opencode-config FILE]\nargentic-host --connect --data DIR [--follow]\nJSON-lines commands: preflight, start, runs, inspect, changes, subscribe, usage, capabilities, session, response, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--claude-code-config FILE and --opencode-config FILE opt into isolated CLI profiles for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--serve keeps the host alive across client disconnects on a private Unix socket. Only the server process drains on Ctrl-C or SIGTERM.\n--connect attaches stdin and stdout to a running Unix host. Closing the client detaches it.\n--follow repeats one subscribe command from stdin, forwarding replies until interrupted.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
+        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--serve] [--limits FILE] [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE] [--claude-code-config FILE] [--opencode-config FILE]\nargentic-host --connect --data DIR [--follow]\nJSON-lines commands: preflight, start, runs, inspect, changes, subscribe, usage, capacity, capabilities, session, response, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--limits FILE sets host admission and delivery quotas. --limits-schema prints its JSON schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--claude-code-config FILE and --opencode-config FILE opt into isolated CLI profiles for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--serve keeps the host alive across client disconnects on a private Unix socket. Only the server process drains on Ctrl-C or SIGTERM.\n--connect attaches stdin and stdout to a running Unix host. Closing the client detaches it.\n--follow repeats one subscribe command from stdin, forwarding replies until interrupted.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--connect") {
@@ -182,6 +221,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut serve_local = false;
+    let mut limits = None;
     let mut data = None;
     let mut workspace = None;
     let mut source = None;
@@ -203,6 +243,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--serve" => serve_local = true,
             "--resume-after-restart" => resume_after_restart = true,
             name @ ("--data"
+            | "--limits"
             | "--workspace"
             | "--source"
             | "--policy"
@@ -215,6 +256,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let value = args.get(i).ok_or("Missing option value")?.clone();
                 match name {
                     "--data" => data = Some(PathBuf::from(value)),
+                    "--limits" => {
+                        if limits.is_some() {
+                            return Err("Specify --limits only once".into());
+                        }
+                        limits = Some(load_limits(value.as_ref())?);
+                    }
                     "--workspace" => workspace = Some(PathBuf::from(value)),
                     "--source" => source = Some(PathBuf::from(value)),
                     "--policy" => policy = Some(PathBuf::from(value)),
@@ -267,6 +314,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     let mut endpoint = None;
     let configure = |host: Host| {
+        let host = match limits {
+            Some(limits) => host.with_limits(limits)?,
+            None => host,
+        };
         let host = match auth_file {
             Some(path) => host.with_codex_auth_file(path),
             None => host,

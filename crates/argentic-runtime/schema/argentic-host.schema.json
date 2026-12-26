@@ -219,6 +219,87 @@
       },
       "additionalProperties": false
     },
+    "AgentCapacity": {
+      "description": "Process-local, point-in-time agent demand and occupancy. Overlapping group totals count work once in each matching group.",
+      "type": "object",
+      "required": [
+        "global",
+        "groups",
+        "harnesses",
+        "runs"
+      ],
+      "properties": {
+        "global": {
+          "description": "All runs sharing the context.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/AgentCapacityCount"
+            }
+          ]
+        },
+        "groups": {
+          "description": "Declared resource groups.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AgentCapacityCount"
+          }
+        },
+        "harnesses": {
+          "description": "Configured and currently used harnesses.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AgentCapacityCount"
+          }
+        },
+        "runs": {
+          "description": "Runs with reserved or waiting work, keyed by local system Start ID.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AgentCapacityCount"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentCapacityCount": {
+      "description": "Counts for a single scope of the instantaneous agent capacity report.",
+      "type": "object",
+      "required": [
+        "active",
+        "uncertain",
+        "waiting"
+      ],
+      "properties": {
+        "active": {
+          "description": "Reservations in preparation, active work and uncertain cleanup.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "limit": {
+          "description": "Configured ceiling, if any. For runs this includes calls and approvals, which can also occupy a slot in the existing per-run work limit.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1.0
+        },
+        "uncertain": {
+          "description": "Subset of active without confirmed physical termination.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "waiting": {
+          "description": "Eligible pending agent Starts observed by the supervisors.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
     "ArgenticFinish": {
       "description": "How the accepted turn proposed completion.",
       "oneOf": [
@@ -866,6 +947,22 @@
           "additionalProperties": false
         },
         {
+          "description": "Sample host admission slots, agent demand and occupancy.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "capacity"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "List adapter capabilities and the allowed harnesses for this host.",
           "type": "object",
           "required": [
@@ -1200,6 +1297,14 @@
           "allOf": [
             {
               "$ref": "#/definitions/UsageReport"
+            }
+          ]
+        },
+        {
+          "description": "Capacity sampled at command execution.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/HostCapacity"
             }
           ]
         },
@@ -1991,6 +2096,51 @@
       },
       "additionalProperties": false
     },
+    "HostCapacity": {
+      "description": "Approximate occupancy at read time. Capacity can change before Start.",
+      "type": "object",
+      "required": [
+        "agents"
+      ],
+      "properties": {
+        "agents": {
+          "description": "Occupancy and pending demand across all runs in this host.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/AgentCapacity"
+            }
+          ]
+        },
+        "availableRunSlots": {
+          "description": "Unreserved run slots, or null without a limit.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "availableStartSlots": {
+          "description": "Unreserved concurrent Start attempts, or null without a limit.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maxActiveWorkPerRun": {
+          "description": "Maximum active work per run, including calls and approvals.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1.0
+        }
+      },
+      "additionalProperties": false
+    },
     "HumanAnswer030": {
       "oneOf": [
         {
@@ -2339,6 +2489,7 @@
               "enum": [
                 "preflight",
                 "runs",
+                "capacity",
                 "capabilities",
                 "shutdown",
                 "quit"
@@ -2667,6 +2818,13 @@
           "type": "string",
           "enum": [
             "usage"
+          ]
+        },
+        {
+          "description": "Read host capacity and agent demand.",
+          "type": "string",
+          "enum": [
+            "capacity"
           ]
         },
         {

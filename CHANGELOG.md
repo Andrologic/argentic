@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `--limits FILE` applies host, harness, model group and delivery limits
+  before recovery. `capacity` shows current occupancy and demand.
+  [Scheduling](docs/scheduling.md) and [configuration schema](crates/argentic-runtime/schema/host-limits.schema.json)
 - `usage` reports retained token counts, elapsed times and declared costs by
   harness, agent and model. Each metric records its own coverage. Shared
   CLI sessions refuse ambiguous resumes after failures. OpenCode can retry

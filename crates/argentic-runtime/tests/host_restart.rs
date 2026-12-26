@@ -2,6 +2,8 @@ use argentic_runtime::{
     harness::ArgenticConfig030,
     standalone::{Host, HostOptions},
 };
+#[path = "host_restart/admission.rs"]
+mod admission;
 #[path = "support/mock_chat.rs"]
 mod mock_chat;
 use argentic_runtime::persistence::{
@@ -52,9 +54,8 @@ impl Process {
         Self::open_with_env(root, policy, resume, &[]).await
     }
 
-    async fn open_with_env(root: &Path, policy: &[u8], resume: bool, env: &[(&str, &str)]) -> Self {
+    fn command(root: &Path, policy: &[u8], resume: bool) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_argentic-host"));
-        command.envs(env.iter().copied());
         command.args([
             "--stop-on-exit",
             "--approve-policy",
@@ -77,7 +78,16 @@ impl Process {
         if resume {
             command.arg("--resume-after-restart");
         }
-        let mut child = command
+        let limits = root.join("limits.json");
+        if limits.exists() {
+            command.arg("--limits").arg(limits);
+        }
+        command
+    }
+
+    async fn open_with_env(root: &Path, policy: &[u8], resume: bool, env: &[(&str, &str)]) -> Self {
+        let mut child = Self::command(root, policy, resume)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -1238,6 +1248,9 @@ async fn cli_skills_are_selected_and_activated_through_the_registered_host_reade
 
 #[path = "host_restart/waits.rs"]
 mod waits;
+
+#[path = "host_restart/limits.rs"]
+mod limits;
 
 #[cfg(unix)]
 #[path = "host_restart/local.rs"]
