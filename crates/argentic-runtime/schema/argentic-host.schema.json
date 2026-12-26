@@ -170,6 +170,13 @@
             }
           ]
         },
+        "steerFailure": {
+          "description": "A failed steering attempt, including a late failure after Stop.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "steeredInto": {
           "description": "Activation that consumed this message as a steer, when confirmed.",
           "type": [
@@ -1313,6 +1320,36 @@
           "additionalProperties": false
         },
         {
+          "description": "Find a delivery receipt and observe its progress without sending.",
+          "type": "object",
+          "required": [
+            "deliveryId",
+            "op",
+            "query"
+          ],
+          "properties": {
+            "deliveryId": {
+              "description": "Original key supplied to deliver in this run.",
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "lookupDelivery"
+              ]
+            },
+            "query": {
+              "description": "Retained run and source, optionally pinned to a snapshot.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RuntimeProjectionQuery030"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "Request retirement of a run.",
           "type": "object",
           "required": [
@@ -1548,6 +1585,14 @@
           "allOf": [
             {
               "$ref": "#/definitions/DeliveryReceipt030"
+            }
+          ]
+        },
+        {
+          "description": "One delivery in a committed run snapshot.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/DeliveryLookup"
             }
           ]
         },
@@ -1823,6 +1868,70 @@
       },
       "additionalProperties": false
     },
+    "DeliveryLookup": {
+      "description": "One committed snapshot. Absence of a receipt does not rule out an in-flight command committing later under the same key.",
+      "type": "object",
+      "required": [
+        "deliveryId",
+        "revision",
+        "scope",
+        "stopping",
+        "terminationUncertain"
+      ],
+      "properties": {
+        "delivery": {
+          "description": "Only accepted Deliver commands have an activation.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DeliveryStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deliveryId": {
+          "description": "The caller's exact key within this run.",
+          "type": "string"
+        },
+        "paused": {
+          "description": "The run is paused. Reading a receipt never resumes it.",
+          "type": "boolean"
+        },
+        "revision": {
+          "description": "Current flow revision, including events after acceptance.",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Retained run and source.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeProjectionScope030"
+            }
+          ]
+        },
+        "stopAttested": {
+          "description": "An operator attested termination of a previous host's work.",
+          "type": "boolean"
+        },
+        "stopping": {
+          "description": "A Stop is in progress.",
+          "type": "boolean"
+        },
+        "terminationUncertain": {
+          "description": "Physical termination is unconfirmed for this run.",
+          "type": "boolean"
+        },
+        "verdict": {
+          "description": "Current verdict, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "DeliveryReceipt030": {
       "type": "object",
       "required": [
@@ -1878,6 +1987,91 @@
         },
         "scope": {
           "$ref": "#/definitions/RuntimeProjectionScope030"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DeliveryStatus": {
+      "description": "Receipt and current disposition of one host delivery, without its body.",
+      "type": "object",
+      "required": [
+        "acceptedRevision",
+        "activationId",
+        "admitted",
+        "agentName",
+        "delivery",
+        "eventId",
+        "phase",
+        "sequence",
+        "statuses"
+      ],
+      "properties": {
+        "acceptedRevision": {
+          "description": "Revision at which the message was accepted by the host.",
+          "type": "string"
+        },
+        "activationId": {
+          "description": "The message activation, distinct from a recipient of steering.",
+          "type": "string"
+        },
+        "admitted": {
+          "description": "The host admitted a separate work for this message. This does not establish that a provider saw it.",
+          "type": "boolean"
+        },
+        "agentName": {
+          "description": "Agent named by the caller.",
+          "type": "string"
+        },
+        "delivery": {
+          "description": "Requested queue or steer mode.",
+          "type": "string"
+        },
+        "eventId": {
+          "description": "Stable event from the original delivery receipt.",
+          "type": "string"
+        },
+        "instance": {
+          "description": "Named instance, or null for the shared instance.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "description": "Current activation phase.",
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Position in the same reducer order as the inspect command.",
+          "type": "string"
+        },
+        "statuses": {
+          "description": "Message states reported by the runtime projection.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "steerFailure": {
+          "description": "Failure code for a failed steer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steeredInto": {
+          "description": "Recipient of a confirmed steer. A queued fallback never sets this.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetActivationId": {
+          "description": "Attempted steer target, even on failure or fallback.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false
@@ -2769,7 +2963,8 @@
             },
             "op": {
               "enum": [
-                "deliver"
+                "deliver",
+                "lookupDelivery"
               ]
             },
             "requestId": false,
@@ -3098,6 +3293,13 @@
           "type": "string",
           "enum": [
             "deliver"
+          ]
+        },
+        {
+          "description": "Read a delivery receipt and its current status.",
+          "type": "string",
+          "enum": [
+            "lookupDelivery"
           ]
         },
         {

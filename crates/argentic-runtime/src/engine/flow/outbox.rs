@@ -19,7 +19,6 @@ use crate::persistence::{
     Result,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, Row, SqlStr, Sqlite, SqlitePool, Transaction};
 use std::{collections::BTreeSet, future::Future, sync::Arc};
 use tokio::sync::OwnedMutexGuard;
@@ -290,11 +289,7 @@ impl DispatchLease030<'_> {
         }
         let event = FlowEvent030 {
             identity: self.effect.identity.clone(),
-            event_id: format!(
-                "steer030:{}:{:x}",
-                if current { "resolved" } else { "consumed" },
-                Sha256::digest(self.effect.id.as_bytes())
-            ),
+            event_id: flow_store030::steer_event_id(&self.effect.id, current),
             expected_revision: revision,
             kind: if consumed {
                 FlowEventKind030::SteerConsumed {

@@ -107,6 +107,9 @@ async fn operator_client(root: &Path, args: &[&str], input: &str, success: bool)
     String::from_utf8(out.stdout).unwrap()
 }
 
+#[path = "local/delivery.rs"]
+mod delivery;
+
 fn graphless(provider: &mock_chat::Server) -> tempfile::TempDir {
     let temp = agent_fixture(provider, 12);
     let mut doc = mock_chat::document();

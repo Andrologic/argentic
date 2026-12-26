@@ -1,6 +1,6 @@
 use super::{
     ActivationSession, ArgenticResponse, ArgenticSessionCheckpoint, ChangeCursor, ChangePage,
-    HostCapacity, ReplayReport, RunInventoryEntry, RunInventoryPage, RunRecord,
+    DeliveryLookup, HostCapacity, ReplayReport, RunInventoryEntry, RunInventoryPage, RunRecord,
     SessionCapabilities, UsageContinuation, UsageReport,
 };
 use crate::{
@@ -147,6 +147,14 @@ pub enum Command {
         /// Correlated input for this operation.
         input: DeliveryRequest030,
     },
+    /// Find a delivery receipt and observe its progress without sending.
+    LookupDelivery {
+        /// Retained run and source, optionally pinned to a snapshot.
+        query: RuntimeProjectionQuery030,
+        /// Original key supplied to deliver in this run.
+        #[serde(rename = "deliveryId")]
+        delivery_id: String,
+    },
     /// Request retirement of a run.
     Stop {
         /// Run identifier returned by Start.
@@ -229,6 +237,12 @@ impl Command {
                 None,
                 Some(&input.delivery_id),
             ),
+            Self::LookupDelivery { query, delivery_id } => (
+                Operation::LookupDelivery,
+                Some(&query.system_start_id),
+                None,
+                Some(delivery_id),
+            ),
             Self::Stop {
                 system_start_id,
                 request_id,
@@ -301,6 +315,8 @@ pub enum Operation {
     ControlRun,
     /// Deliver a message to an eligible agent.
     Deliver,
+    /// Read a delivery receipt and its current status.
+    LookupDelivery,
     /// Request retirement of a run.
     Stop,
     /// Resolve a previous host's unresolved Stop by operator attestation.
@@ -449,7 +465,7 @@ fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
             &[Answer, ControlRun, Stop, ResolveStop],
             &["systemStartId", "requestId"],
         ),
-        (&[Deliver], &["systemStartId", "deliveryId"]),
+        (&[Deliver, LookupDelivery], &["systemStartId", "deliveryId"]),
     ];
     cases
         .into_iter()
@@ -567,6 +583,8 @@ pub enum CommandResult {
     ControlRun(FlowReceipt030),
     /// Durable delivery receipt.
     Deliver(DeliveryReceipt030),
+    /// One delivery in a committed run snapshot.
+    LookupDelivery(Box<DeliveryLookup>),
     /// Stop state.
     Stop(PublicStopState),
     /// Durable operator attestation.
@@ -725,6 +743,7 @@ mod tests {
             json!({"interrupted":{"op":"verify","outcome":"uncertain"}}),
             json!({"interrupted":{"op":"start","outcome":"uncertain","requestId":"r","deliveryId":"d"}}),
             json!({"interrupted":{"op":"deliver","outcome":"uncertain","systemStartId":"run","deliveryId":null}}),
+            json!({"interrupted":{"op":"lookupDelivery","outcome":"uncertain","systemStartId":"run"}}),
         ] {
             assert!(!reply.is_valid(&invalid), "{invalid}");
         }
@@ -734,7 +753,7 @@ mod tests {
     fn interruption_echoes_request_and_delivery_ids() {
         let replies = include_str!("../../tests/fixtures/host-replies.jsonl");
         let commands = include_str!("../../tests/fixtures/host-commands.jsonl");
-        for op in ["start", "deliver"] {
+        for op in ["start", "deliver", "lookupDelivery"] {
             let line = commands
                 .lines()
                 .find(|line| serde_json::from_str::<Value>(line).unwrap()["op"] == op)

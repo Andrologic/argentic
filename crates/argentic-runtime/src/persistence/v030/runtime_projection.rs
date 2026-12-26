@@ -1,6 +1,7 @@
 //! Public view of a captured 0.3 reducer state, including terminal call results.
 //! Authorization, atomic reads and pagination remain the native host's responsibility.
 use super::flow030::{FlowPlan030, FlowState030, Frame030, Instance030};
+use super::flow_store030::{steer_event_id, steer_resolution, SteerResolution};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -122,6 +123,59 @@ fn sorted_page<'a, T>(
     Ok(sorted.into_iter().skip(start).take(len))
 }
 
+#[derive(Default)]
+pub(crate) struct SteerOutcome<'a> {
+    pub target: Option<&'a str>,
+    pub consumed: bool,
+    pub failure: Option<String>,
+    fallback: bool,
+}
+
+/// A Stop can withdraw a pending offer after the provider request was
+/// written. The reducer keeps the withdrawal and journals any later proof.
+/// Inspection and session readback must observe both in the same snapshot.
+pub(crate) fn steer_outcomes(
+    state: &FlowState030,
+    current: bool,
+) -> Result<BTreeMap<String, SteerOutcome<'_>>, ProjectionError030> {
+    let mut outcomes = BTreeMap::new();
+    for delivery in &state.steer_deliveries {
+        let mut outcome = SteerOutcome {
+            target: Some(&delivery.work.activation_id),
+            consumed: delivery.status == "consumed",
+            fallback: delivery.status == "fallback",
+            failure: delivery
+                .reason
+                .clone()
+                .filter(|_| delivery.status == "failed"),
+        };
+        if current && state.stopping && delivery.status == "withdrawn" {
+            let id = steer_event_id(&delivery.effect_id, true);
+            if let Some(record) = state.events.get(&id) {
+                let invalid = || ProjectionError030::InvalidEvent {
+                    id: id.clone(),
+                    revision: record.receipt.revision.clone(),
+                };
+                let body = argentic_core::durable_json::value(&record.event_json)
+                    .map_err(|_| invalid())?;
+                match steer_resolution(delivery, &body["kind"]).map_err(|_| invalid())? {
+                    SteerResolution::Consumed => outcome.consumed = true,
+                    SteerResolution::Refused("not-received") => (),
+                    SteerResolution::Refused(code) => outcome.failure = Some(code.into()),
+                }
+            }
+        }
+        if outcomes
+            .insert(delivery.delivery_activation_id.clone(), outcome)
+            .is_some()
+        {
+            return Err(ProjectionError030::InvalidState);
+        }
+    }
+
+    Ok(outcomes)
+}
+
 #[cfg(test)]
 pub(crate) fn project_runtime030(
     plan: &FlowPlan030,
@@ -211,29 +265,11 @@ pub(crate) fn project_runtime_page030(
         .collect::<Vec<_>>();
     let activation_page: Vec<_> =
         sorted_page(&state.activations, |a| &a.id, &mut offset, &mut limit)?.collect();
-    let confirmed_after_stop = if argentic_core::uses_040_flow(&plan.versions.contract)
-        && state.stopping
-        && activation_page
-            .iter()
-            .any(|(_, a)| a.message_json.is_some() && a.agent.is_some())
+    let steers = if activation_page
+        .iter()
+        .any(|(_, a)| a.message_json.is_some() && a.agent.is_some())
     {
-        let mut deliveries = std::collections::BTreeSet::new();
-        for (event_id, record) in &state.events {
-            let invalid_event = || ProjectionError030::InvalidEvent {
-                id: event_id.clone(),
-                revision: record.receipt.revision.clone(),
-            };
-            if let Some(id) = argentic_core::durable_json::at_path(
-                &record.event_json,
-                &["kind", "SteerConsumed", "delivery_activation_id"],
-            )
-            .map_err(|_| invalid_event())?
-            {
-                let id = serde_json::from_str::<String>(id.get()).map_err(|_| invalid_event())?;
-                deliveries.insert(id);
-            }
-        }
-        deliveries
+        steer_outcomes(state, argentic_core::uses_040_flow(&plan.versions.contract))?
     } else {
         Default::default()
     };
@@ -266,19 +302,15 @@ pub(crate) fn project_runtime_page030(
                     .as_ref()
                     .filter(|_| a.agent.is_some())
                     .map(|raw| {
-                        let steer = state
-                            .steer_deliveries
-                            .iter()
-                            .find(|s| s.delivery_activation_id == a.id);
+                        let steer = steers.get(&a.id);
                         let mut statuses = vec!["sent".into()];
                         if a.phase == "queued" {
                             statuses.push("queued".into());
                         }
-                        if steer.is_some_and(|s| s.status == "fallback") {
+                        if steer.is_some_and(|s| s.fallback) {
                             statuses.push("fallback".into());
                         }
-                        let consumed = steer.is_some_and(|s| s.status == "consumed")
-                            || confirmed_after_stop.contains(&a.id);
+                        let consumed = steer.is_some_and(|s| s.consumed);
                         let started = a.start_effect_id.as_ref().is_some_and(|id| {
                             !argentic_core::uses_040_flow(&plan.versions.contract)
                                 || handoffs.contains(id)
@@ -310,10 +342,8 @@ pub(crate) fn project_runtime_page030(
                                 .unwrap_or_else(|| "host".into()),
                             message_json: raw.clone(),
                             statuses,
-                            target_activation_id: steer.map(|s| s.work.activation_id.clone()),
-                            steer_failure: steer
-                                .filter(|s| s.status == "failed")
-                                .and_then(|s| s.reason.clone()),
+                            target_activation_id: steer.and_then(|s| s.target).map(str::to_owned),
+                            steer_failure: steer.and_then(|s| s.failure.clone()),
                         }
                     }),
                 work_text: a

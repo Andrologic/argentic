@@ -82,6 +82,9 @@ pub struct ActivationSession {
     pub delivery: String,
     /// Activation that consumed this message as a steer, when confirmed.
     pub steered_into: Option<String>,
+    /// A failed steering attempt, including a late failure after Stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_failure: Option<String>,
     /// Last committed activation phase.
     pub phase: String,
     /// The reducer still awaits physical completion. This does not imply
@@ -127,7 +130,13 @@ impl Host {
     ) -> Result<ActivationSession> {
         let inputs = self.policies.acquire().await?;
         let mut tx = self.pool.begin().await?;
-        let work = verified_activation(&mut tx, &inputs, system_start_id, activation_id).await?;
+        let mut work =
+            verified_activation(&mut tx, &inputs, system_start_id, activation_id).await?;
+        if work.state.stopping && work.activation().delivery == "steer" {
+            crate::persistence::flow_store030::hydrate_steer_resolutions(&mut tx, &mut work.state)
+                .await
+                .map_err(|_| incomplete())?;
+        }
         let session = work.session(&mut tx).await?;
         tx.commit().await?;
         Ok(session)
@@ -181,13 +190,22 @@ impl VerifiedActivation {
                         && earlier.start_effect_id.is_some()
                 })
         });
-        let steered_into = state
-            .steer_deliveries
-            .iter()
-            .find(|delivery| {
-                delivery.delivery_activation_id == activation.id && delivery.status == "consumed"
-            })
-            .map(|delivery| delivery.work.activation_id.clone());
+        let steer = if activation.delivery == "steer" {
+            crate::persistence::runtime_projection030::steer_outcomes(
+                state,
+                argentic_core::uses_040_flow(&self.capture.versions.contract),
+            )
+            .map_err(|_| incomplete())?
+            .remove(&activation.id)
+        } else {
+            None
+        };
+        let steered_into = steer
+            .as_ref()
+            .filter(|s| s.consumed)
+            .and_then(|s| s.target)
+            .map(str::to_owned);
+        let steer_failure = steer.and_then(|s| s.failure);
         let response = if self.supports_response(true) {
             match self.response(db).await {
                 Ok(None) => SessionResponseStatus::NotAccepted,
@@ -255,6 +273,7 @@ impl VerifiedActivation {
             discarded: instance.map(|i| i.discarded),
             delivery: activation.delivery.clone(),
             steered_into,
+            steer_failure,
             phase: activation.phase.clone(),
             physical: activation.physical,
             admitted,

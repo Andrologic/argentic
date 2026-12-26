@@ -90,6 +90,13 @@ remise de cette activation à son exécuteur. Une activation `running` avec
 Une consigne `steer` absorbée par un autre travail reste à `admitted: false`
 et indique sa cible dans `steeredInto`.
 
+Après une coupure, utilisez [`lookupDelivery`](../crates/argentic-runtime/HOST.md#looking-up-a-message)
+avec le périmètre de l’exécution et la clé exacte de l’envoi. Le reçu permet
+de retrouver l’activation sans relire le message ni le renvoyer. Si le guidage
+revient en file, `targetActivationId` conserve la cible tentée et
+`steeredInto` reste vide. La session et le reçu signalent aussi un échec
+dans `steerFailure`, même si la confirmation de cet échec arrive après l’arrêt.
+
 L’admission reste visible après la fin du travail et après réouverture.
 Elle ne garantit ni l’envoi au fournisseur ni la possibilité d’interrompre
 le travail. Après une coupure, consultez aussi `runVerdict`, `operator`

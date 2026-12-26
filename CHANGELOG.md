@@ -42,6 +42,9 @@
 - Unix hosts support `--serve`, `--connect` and `--connect --follow`. Client
   disconnects preserve owned work. `changes` and `subscribe` resume from
   the last applied cursor. `lookupRun` finds a Start by its exact request ID.
+  `lookupDelivery` finds an accepted external message by run and delivery ID.
+  It distinguishes admission from confirmed steering and queue fallback.
+  The optional `session.steerFailure` includes late failures after Stop.
   `activeRuns` lists the runs affected by shutdown.
   Use `capabilities` and `session` for current and captured adapter profiles.
   The stdio `response` command now also reads verified Codex results. Update

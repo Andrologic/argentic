@@ -485,6 +485,26 @@ fn validate_waits(state: &FlowState030, durations: &BTreeMap<&Address030, u64>) 
     Ok(())
 }
 
+impl FlowIdentity030 {
+    fn allocated_id(&self, event: &str, kind: &str, ordinal: usize) -> String {
+        // JSON tuple framing is injective even when native IDs contain delimiters.
+        encoded(&(
+            &self.system_start_id,
+            &self.flow_invocation_id,
+            event,
+            kind,
+            ordinal,
+        ))
+    }
+
+    /// The external Deliver transition allocates its message activation
+    /// first, before queueing, steering or starting the recipient. This ID
+    /// alone is not evidence that the event was accepted.
+    pub fn delivery_activation_id(&self, event_id: &str) -> String {
+        self.allocated_id(event_id, "activation", 0)
+    }
+}
+
 struct Engine<'a> {
     plan: &'a FlowPlan030,
     state: FlowState030,
@@ -497,14 +517,10 @@ struct Engine<'a> {
 }
 impl Engine<'_> {
     fn id(&mut self, kind: &str) -> String {
-        // JSON tuple framing is injective even when native IDs contain delimiters.
-        let id = encoded(&(
-            &self.state.identity.system_start_id,
-            &self.state.identity.flow_invocation_id,
-            self.event_id,
-            kind,
-            self.ordinal,
-        ));
+        let id = self
+            .state
+            .identity
+            .allocated_id(self.event_id, kind, self.ordinal);
         self.ordinal += 1;
         id
     }

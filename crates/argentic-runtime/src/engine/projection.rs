@@ -4,7 +4,7 @@ use crate::engine::host::HostState;
 use crate::persistence::{
     dto::EngineSourceRevision,
     failure,
-    flow030::FlowPlan030,
+    flow030::{FlowPlan030, FlowState030},
     runtime_projection030::{
         self, RuntimeActivation030, RuntimeGroup030, RuntimeInstance030, RuntimePath030,
         RuntimeProjection030,
@@ -100,7 +100,7 @@ pub struct RuntimeProjectionPage030 {
 
 fn page(
     scope: RuntimeProjectionScope030,
-    continuation: Option<RuntimeProjectionContinuation030>,
+    continuation: Option<&RuntimeProjectionContinuation030>,
     revision: &str,
     snapshot_version: Option<String>,
     total: usize,
@@ -222,11 +222,40 @@ pub(crate) async fn read_on(
     query: RuntimeProjectionQuery030,
     continuation: Option<RuntimeProjectionContinuation030>,
 ) -> Result<RuntimeProjectionPage030> {
+    Ok(
+        read_view(host, db, query, Selection::Page(continuation.as_ref()))
+            .await?
+            .0,
+    )
+}
+
+/// Read one Deliver activation regardless of the page it would appear on.
+/// The caller checks its retained event and admission in the same transaction.
+pub(crate) async fn read_delivery_on(
+    host: &HostState,
+    db: &mut SqliteConnection,
+    query: RuntimeProjectionQuery030,
+    event_id: &str,
+) -> Result<(RuntimeProjectionPage030, FlowState030)> {
+    read_view(host, db, query, Selection::Delivery(event_id)).await
+}
+
+enum Selection<'a> {
+    Page(Option<&'a RuntimeProjectionContinuation030>),
+    Delivery(&'a str),
+}
+
+async fn read_view(
+    host: &HostState,
+    db: &mut SqliteConnection,
+    query: RuntimeProjectionQuery030,
+    selection: Selection<'_>,
+) -> Result<(RuntimeProjectionPage030, FlowState030)> {
     // Observation does not require a live executor or grant authority to resume.
     // Read capture and state together so a page describes one committed revision.
     let mut tx = db.begin().await?;
     let row = sqlx::query("SELECT s.capture_json,r.plan_json,
-        CASE WHEN r.state_json ->> '$.stopping' THEN r.state_json
+        CASE WHEN ? OR r.state_json ->> '$.stopping' THEN r.state_json
             ELSE json_set(r.state_json, '$.events', json('{}')) END AS state_json,
         r.source_json,r.snapshot_id,r.epoch,
         (SELECT json_group_array(h.effect_id) FROM engine_flow030_handoffs h
@@ -242,6 +271,7 @@ pub(crate) async fn read_on(
           AND p.intent_ms IS NOT NULL AND p.result IS NULL) AS private_mcp_unresolved,
         EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=r.system_id) AS interrupted,
         EXISTS(SELECT 1 FROM engine_flow030_owners o WHERE o.system_id=r.system_id AND o.status='revoked') AS revoked FROM engine_start030_requests s JOIN engine_flow030_runs r ON r.system_id=s.system_id AND r.invocation_id=s.invocation_id WHERE s.system_id=?")
+        .bind(matches!(selection, Selection::Delivery(_)))
         .bind(&query.system_start_id).fetch_optional(&mut *tx).await?
         .ok_or_else(|| failure("NOT_FOUND", "systemStartId", "Native flow capture is absent"))?;
     let capture: crate::persistence::start030::StartCapture030 =
@@ -290,8 +320,9 @@ pub(crate) async fn read_on(
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let handoffs = serde_json::from_str(row.try_get("handoffs")?)?;
     let current = argentic_core::uses_040_flow(&plan.versions.contract);
+    let inline_events = !state.events.is_empty();
     if current && state.stopping {
-        crate::persistence::flow_store030::hydrate_steer_consumptions(&mut tx, &mut state)
+        crate::persistence::flow_store030::hydrate_steer_resolutions(&mut tx, &mut state)
             .await
             .map_err(|_| failure("CORRELATION", "projection", "Retained steer proof differs"))?;
     }
@@ -324,8 +355,26 @@ pub(crate) async fn read_on(
         ))?;
         snapshot_version = Some(format!("{:x}", Sha256::digest(facts)));
     }
-    let total =
-        state.instances.len() + state.activations.len() + state.groups.len() + state.paths.len();
+    let (continuation, first, total, limit) = match selection {
+        Selection::Page(continuation) => (
+            continuation,
+            0,
+            state.instances.len()
+                + state.activations.len()
+                + state.groups.len()
+                + state.paths.len(),
+            PAGE_SIZE,
+        ),
+        Selection::Delivery(event_id) => {
+            let id = state.identity.delivery_activation_id(event_id);
+            // The projector sorts by ID within each section but preserves
+            // the reducer's original sequence number on the message.
+            let first =
+                state.instances.len() + state.activations.iter().filter(|a| a.id < id).count();
+            let len = usize::from(state.activations.iter().any(|a| a.id == id));
+            (None, first, len, len)
+        }
+    };
     let mut page = page(
         scope,
         continuation,
@@ -334,7 +383,11 @@ pub(crate) async fn read_on(
         total,
         |offset| {
             runtime_projection030::project_runtime_page030(
-                &plan, &state, &handoffs, offset, PAGE_SIZE,
+                &plan,
+                &state,
+                &handoffs,
+                first + offset,
+                limit,
             )
             .map_err(|error| failure("CORRELATION", "projection", &error.to_string()))
         },
@@ -374,7 +427,12 @@ pub(crate) async fn read_on(
             && state.activations.iter().any(|activation| {
                 activation.physical && !private_mcp_resolved.contains(&activation.id)
             }));
-    Ok(page)
+    if !inline_events {
+        // Steer hydration only materializes a subset of a detached journal.
+        // Keep the original representation for subsequent event lookups.
+        state.events.clear();
+    }
+    Ok((page, state))
 }
 
 #[cfg(test)]
@@ -392,7 +450,7 @@ mod tests {
         let total = view.instances.len();
         page(
             scope,
-            continuation,
+            continuation.as_ref(),
             &revision,
             snapshot_version,
             total,

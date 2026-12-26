@@ -112,6 +112,8 @@ Start a Unix server, detach a client and reconnect to a pending human decision.
 The [provider-free example](examples/fixtures/deux-verifications.json)
 includes a five-second wait. The [client](examples/operate.py) can inspect,
 pause, resume and stop a run that supports these controls.
+Use `deliver` to address a shared or named instance and `delivery` to check
+the receipt by its original key after reconnecting.
 The [three-harness review](examples/fixtures/revue-en-trois-versions.json)
 uses a continuous author and two independent reviewers. The host can bound
 [concurrency](../../docs/scheduling.md), inspect [sessions](../../docs/harness-sessions.md)

@@ -2,8 +2,11 @@
 //! This does not authenticate live host inputs or re-run the compiler, providers,
 //! preparation/content policies, calls or protocol schema validators.
 use crate::persistence::{flow030::*, flow_store030};
+#[path = "delivery_readback030.rs"]
+mod delivery;
 #[path = "replay_human030.rs"]
 mod human;
+pub(crate) use delivery::{delivery_mismatch, delivery_receipt};
 #[path = "replay_work030.rs"]
 mod work;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

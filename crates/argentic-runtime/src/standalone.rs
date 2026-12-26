@@ -94,6 +94,8 @@ mod limits;
 pub use limits::{DeliveryBacklogLimits, HostCapacity, HostLimits};
 mod inventory;
 pub use inventory::{RunInventoryEntry, RunInventoryPage, RunRecord};
+mod delivery;
+pub use delivery::{DeliveryLookup, DeliveryStatus};
 mod observation;
 mod recovery;
 mod verification;

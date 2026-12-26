@@ -958,6 +958,26 @@ async fn check_steer_before_deferred_start(harness_limit: bool) {
     .await
     .unwrap();
     assert_eq!(pending, 1);
+    let query = api::RuntimeProjectionQuery030 {
+        system_start_id: scope.system_start_id.clone(),
+        source: scope.source.clone(),
+        snapshot_id: Some(scope.snapshot_id.clone()),
+    };
+    let read = async |key: &str| {
+        host.lookup_delivery(&query, key)
+            .await
+            .unwrap()
+            .delivery
+            .unwrap()
+    };
+    let signal = read("Beta queued signal").await;
+    let target = read("Beta work").await;
+    assert!(!signal.admitted && !target.admitted);
+    assert_eq!(
+        signal.target_activation_id.as_ref(),
+        Some(&target.activation_id)
+    );
+    assert!(signal.steered_into.is_none());
     submit_done(alpha);
     let beta = server.next().await;
     assert!(beta.body["messages"].to_string().contains("Beta work"));
@@ -975,6 +995,10 @@ async fn check_steer_before_deferred_start(harness_limit: bool) {
         finished == 2
     })
     .await;
+    let received = read("Beta queued signal").await;
+    assert_eq!(received.accepted_revision, signal.accepted_revision);
+    assert_eq!(received.steered_into, Some(target.activation_id));
+    assert!(!received.admitted && read("Beta work").await.admitted);
     host.shutdown(&[scope.system_start_id]).await.unwrap();
     host.close().await.unwrap();
 }
@@ -1048,6 +1072,21 @@ async fn check_delivery_backlog(limited: bool) {
         result = &mut lost => panic!("delivery returned before the ACK barrier: {result:?}"),
     }
     drop(lost);
+    let query = api::RuntimeProjectionQuery030 {
+        system_start_id: scope.system_start_id.clone(),
+        source: scope.source.clone(),
+        snapshot_id: Some(scope.snapshot_id.clone()),
+    };
+    let receipt = host
+        .lookup_delivery(&query, "first")
+        .await
+        .unwrap()
+        .delivery
+        .unwrap();
+    assert!(!receipt.admitted);
+    assert_eq!(receipt.statuses, ["sent", "queued"]);
+    assert_eq!(receipt.instance.as_deref(), Some("main"));
+    assert!(receipt.steered_into.is_none());
     let second = input("second", "waiting", 2048);
     let retained = host.deliver(second.clone()).await.unwrap();
     if limited {
@@ -1104,6 +1143,15 @@ async fn check_delivery_backlog(limited: bool) {
     let (events, journal_bytes, state_bytes) = snapshot().await.unwrap();
     assert_eq!(events, (1 + expected_backlog) as i64);
     let recovered = host.deliver(first).await.unwrap();
+    assert_eq!(receipt.event_id, recovered.event_id);
+    assert_eq!(receipt.accepted_revision, recovered.revision);
+    assert_eq!(
+        host.lookup_delivery(&query, "first")
+            .await
+            .unwrap()
+            .delivery,
+        Some(receipt)
+    );
     assert_eq!(
         recovered.revision.parse::<u64>().unwrap() + 1,
         retained.revision.parse::<u64>().unwrap()
@@ -1147,6 +1195,42 @@ async fn check_delivery_backlog(limited: bool) {
     let state = finish(&host, &run).await;
     assert_eq!(state["verdict"], "cancelled");
     let stop_ms = stop_started.elapsed().as_millis();
+    let completed = host
+        .lookup_delivery(&query, "active")
+        .await
+        .unwrap()
+        .delivery
+        .unwrap();
+    assert!(completed.admitted);
+    assert!(completed.statuses.iter().any(|s| s == "consumed"));
+    let mut broken: persistence::flow030::FlowState030 =
+        serde_json::from_value(state.clone()).unwrap();
+    broken
+        .activations
+        .iter_mut()
+        .find(|a| a.id == completed.activation_id)
+        .unwrap()
+        .result = None;
+    let mut tx = host.pool.begin().await.unwrap();
+    let error =
+        persistence::replay_verify030::delivery_receipt(&mut tx, &broken, &completed.event_id)
+            .await
+            .unwrap_err();
+    assert_eq!(error.code, "CORRELATION");
+    tx.rollback().await.unwrap();
+    let stopped = ["first", "second"];
+    let mut admitted = 0;
+    for key in stopped {
+        let delivery = host
+            .lookup_delivery(&query, key)
+            .await
+            .unwrap()
+            .delivery
+            .unwrap();
+        admitted += usize::from(delivery.admitted);
+        assert!(!delivery.statuses.iter().any(|s| s == "consumed"));
+    }
+    assert_eq!(admitted, 1);
     assert!(tokio::time::timeout(WAIT_FOR, stream_closed)
         .await
         .unwrap()
@@ -1215,6 +1299,15 @@ async fn unrelated_delivery_and_stop_survive_damaged_input_history() {
             .rows_affected(),
         1
     );
+    let query = api::RuntimeProjectionQuery030 {
+        system_start_id: identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+        snapshot_id: Some(identity.snapshot_id.clone()),
+    };
+    assert_eq!(
+        host.lookup_delivery(&query, "work").await.unwrap_err().code,
+        "CORRELATION"
+    );
     for text in ["original-input ", "damaged-input "] {
         assert_eq!(
             host.deliver(delivery("work", text)).await.unwrap_err().code,
@@ -1224,6 +1317,14 @@ async fn unrelated_delivery_and_stop_survive_damaged_input_history() {
     let next = delivery("next", "independent-input ");
     let queued = host.deliver(next.clone()).await.unwrap();
     assert_eq!(host.deliver(next).await.unwrap().revision, queued.revision);
+    let seen = host
+        .lookup_delivery(&query, "next")
+        .await
+        .unwrap()
+        .delivery
+        .unwrap();
+    assert_eq!(seen.accepted_revision, queued.revision);
+    assert!(!seen.admitted);
     submit_done(active);
 
     let turned = server.next().await;

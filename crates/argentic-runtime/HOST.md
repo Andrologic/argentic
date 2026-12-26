@@ -250,6 +250,7 @@ receipt IDs, revisions and cursors as opaque.
 | `start`, `start_with_harnesses`, `start_with_argentic_session_checkpoint` | Request ID, optional entry, harness opt-in and optional explicit checkpoint through the checkpoint method | `RetainedStart030` with receipt and native capture |
 | `runs`, `runs_page` | No arguments or an exclusive Start request-ID cursor | `Vec<RunRecord>` or `RunInventoryPage` |
 | `lookup_run` | Original Start request ID | `Option<RunInventoryEntry>` |
+| `lookup_delivery` | Run projection query and original delivery ID | `DeliveryLookup` with an optional `DeliveryStatus` |
 | `projection`, `humans` | Run query or human scope, with the corresponding optional continuation | `RuntimeProjectionPage030` or `HumanPage030` |
 | `verify` | Borrowed projection query | Replay status and first area of disagreement in one database snapshot |
 | `submit_person`, `control_run`, `deliver`, `stop` | `HumanSubmission`, `OperatorRequest`, `DeliveryRequest030` or `EngineStopRequest` | `HumanSubmissionReceipt`, `FlowReceipt030`, `DeliveryReceipt030` or `PublicStopState`, respectively |
@@ -303,16 +304,13 @@ Use `Host::read_response` to read any of the four built-in harnesses.
 `Host::read_argentic_response` retains its existing scope for Argentic,
 Claude Code and OpenCode. Both methods return the same response type.
 
-The same API covers the Argentic, Claude Code and OpenCode adapters. Read
-Codex messages through the run projection.
-
 Use the Start receipt's `identity.system_start_id` and the activation ID from
 the run projection. The same IDs work after reopening the database with
 the same source, workspace and approved policy. No provider or session
 checkpoint is required for this read. Treat the response as private data.
 
 ```rust
-if let Some(response) = host.read_argentic_response(&system_id, &activation_id).await? {
+if let Some(response) = host.read_response(&system_id, &activation_id).await? {
     let text = response.text.as_deref();
     let report = response.results.get("report").map(|value| value.as_str());
     let mode = response.finished_by;
@@ -1798,8 +1796,9 @@ contains the committed receipt. If you re-send the identical Start with its
 original `requestId` under the same source, workspace and permissions, the
 host returns the committed receipt without starting another run. For an
 answer, inspect the human request and its revision before submitting again.
-For a delivery or operator action, inspect the run and correlate the retained
-state with the original operation.
+For a delivery, call [`lookupDelivery`](#looking-up-a-message) with the original
+run and key. For an operator action, inspect the run and correlate the
+retained state with the original operation.
 
 Disconnect drainage records describe host shutdown. A standalone
 `{"drained":true}` confirms that the host drained and closed. All shutdown
@@ -1891,6 +1890,41 @@ crash can leave one before the first byte is sent or after a reply that
 the host did not record. Runs from before intent recording may lack
 evidence. The result carries no permission to replay the tool and
 contains no tool parameters or remote credentials.
+
+### Looking up a message
+
+`lookupDelivery` takes the same `query` as `inspect` and the exact
+`deliveryId` used for `deliver`. Each key is local to one run and contains
+1 to 128 UTF-8 bytes. Whitespace and Unicode normalization matter.
+Use `lookupRun` for the initial Start, including its entry.
+
+```json
+{"op":"lookupDelivery","query":{"systemStartId":"sys","source":{"owner":{"projectId":"project","planId":"plan","branch":"main"},"revision":"1","sourceSha256":"sha"},"snapshotId":"snapshot"},"deliveryId":"message-1"}
+```
+
+The read works after shutdown and reopening. It never submits a message or
+releases a hold. A null `delivery` means the read snapshot contains no accepted
+delivery for that key. A simultaneous send may still commit. To retry a send,
+repeat the entire original request, including the exact `messageJson`.
+
+The outer `revision`, `verdict`, `stopping` and `terminationUncertain` describe
+the run at read time. The host includes `paused` and `stopAttested` when true.
+The nested `delivery` identifies the original `eventId`, `acceptedRevision` and
+`activationId`. It reports the agent, instance, mode, sequence, phase and
+statuses without disclosing the message or the answer. The host checks this
+delivery against its retained evidence in one read transaction. Use `verify`
+for a full replay.
+
+- `admitted` records a handoff for a separate mission. It cannot confirm
+  receipt by a provider.
+- `consumed` means the mission returned a result or the steer was confirmed.
+  A failed mission also has a result. Check the verdict separately. An operator
+  attestation can coexist with `terminationUncertain` after a restart.
+- `targetActivationId` records the intended recipient of a steer. Only
+  confirmed steering sets `steeredInto`. A fallback can start a separate
+  mission and retain the original target.
+- `steerFailure` reports a failed attempt. After Stop, a late confirmation
+  or failure remains visible through `lookupDelivery`, `inspect` and `session`.
 
 ## AgSDL 0.4.0 delivery and cancellation
 

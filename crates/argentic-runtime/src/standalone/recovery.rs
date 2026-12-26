@@ -14,7 +14,7 @@ use crate::{
             FlowPlan030, FlowReceipt030, FlowState030, Instance030, InstanceState030, Step030,
             WorkRef030, WorkResultRecord030,
         },
-        flow_store030::{event_record_tx, retained_event_matches, StoreError030},
+        flow_store030::{accepted_event_tx, StoreError030},
         start030::StartCapture030,
         Result,
     },
@@ -1035,41 +1035,11 @@ async fn accepted_event(
     state: &FlowState030,
     event: &str,
 ) -> Result<(FlowReceipt030, Value)> {
-    let id = &state.identity;
-    let (raw, receipt): (String, String) = sqlx::query_as(
-        "SELECT event_json,receipt_json FROM engine_flow030_events
-         WHERE system_id=? AND invocation_id=? AND event_id=? AND receipt_json IS NOT NULL
-           AND json_type(event_json,'$.kind')='object'",
-    )
-    .bind(&id.system_start_id)
-    .bind(&id.flow_invocation_id)
-    .bind(event)
-    .fetch_optional(&mut *db)
-    .await?
-    .ok_or_else(unavailable)?;
-    let record = event_record_tx(db, state, event)
+    accepted_event_tx(db, state, event)
         .await
-        .map_err(|error| match error {
-            StoreError030::Sql(error) => crate::persistence::dto::EngineFailure::from(error),
-            _ => unavailable(),
-        })?
-        .ok_or_else(unavailable)?;
-    let receipt: FlowReceipt030 = serde_json::from_str(&receipt)?;
-    let body: Value = serde_json::from_str(&raw)?;
-    let expected = body["expectedRevision"]
-        .as_str()
-        .filter(|r| number::canonical(r))
-        .ok_or_else(unavailable)?;
-    if !retained_event_matches(&record, &raw, &receipt).map_err(|_| unavailable())?
-        || body["identity"] != json!(id)
-        || body["eventId"] != event
-        || receipt.event_id != event
-        || number::increment(expected) != receipt.revision
-        || number::cmp(&receipt.revision, &state.revision).is_gt()
-    {
-        return Err(unavailable());
-    }
-    Ok((receipt, body))
+        .map_err(route_error)?
+        .filter(|(_, body)| body["kind"].is_object())
+        .ok_or_else(unavailable)
 }
 
 #[cfg(test)]

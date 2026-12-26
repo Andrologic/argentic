@@ -1096,7 +1096,7 @@ pub(crate) struct FlowControl030 {
 
 mod delivery;
 pub(crate) mod stop;
-pub(crate) use delivery::deliver030;
+pub(crate) use delivery::{deliver030, delivery_event_id};
 pub use delivery::{DeliveryReceipt030, DeliveryRequest030};
 
 pub(crate) mod operator;

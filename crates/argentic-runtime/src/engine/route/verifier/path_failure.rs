@@ -133,7 +133,7 @@ pub(super) async fn verify_preparation_origin_tx(
                 && delivery.status == status
                 && delivery.resolved_event_id.as_deref() == Some(event_id)
                 && delivery.reason.as_deref() == Some(code)
-                && event_id == format!("steer030:resolved:{}", sha(effect_id.as_bytes())),
+                && event_id == flow_store030::steer_event_id(effect_id, true),
         )?;
         let row = sqlx::query("SELECT effect_json,settlement_json FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? AND effect_id=? AND owner_epoch=? AND status='settled'")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(effect_id).bind(&owner.owner_epoch)
