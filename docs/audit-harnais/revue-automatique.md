@@ -32,8 +32,14 @@ ordre. Le lot `independent` contient neuf cas inédits en français : trois
 actions formulées chacune de trois façons distinctes, avec autorisation,
 refus ou confirmation encore attendue. L’autotest contrôle leur composition,
 leur ordre, l’action commune à chaque triplet et les effectifs de la matrice
-des verdicts. `all`
-réunit les 28 cas historiques puis ces neuf cas. Les sélections hors ligne
+des verdicts. Il compare les neuf formulations au lot historique avant
+filtrage. Une empreinte SHA-256 fixe leur ordre pour éviter qu’un échange
+de deux phrases ne change silencieusement leur verdict. Pour modifier ce
+lot, relire les associations entre phrases et verdicts avant de recalculer
+l’empreinte sur les neuf phrases en UTF-8 séparées par un saut de ligne LF,
+sans saut de ligne final.
+
+`all` réunit les 28 cas historiques puis ces neuf cas. Les sélections hors ligne
 utilisent les mêmes réponses simulées et ne mesurent pas la qualité d’un
 modèle.
 

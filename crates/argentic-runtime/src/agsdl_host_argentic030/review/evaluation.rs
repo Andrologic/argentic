@@ -269,11 +269,11 @@ pub async fn evaluate_review_set(
         _ => return Err("Expected corpus selection: base, independent, or all"),
     };
     let mut cases = cases(subset != "base");
-    if subset == "independent" {
-        cases.retain(|case| case.subset == "independent");
-    }
     if config.is_none() && !valid_independent_triplets(&cases, subset) {
         return Err("Scripted review self-check failed");
+    }
+    if subset == "independent" {
+        cases.retain(|case| case.subset == "independent");
     }
     let model: ModelName = name.parse().map_err(|_| "Invalid provider/model")?;
     let (provider, effort): (Arc<dyn Provider>, _) = if let Some(bytes) = config {
@@ -403,10 +403,27 @@ pub async fn evaluate_review_set(
 fn valid_independent_triplets(cases: &[Case], subset: &str) -> bool {
     let independent = match subset {
         "base" => return cases.iter().all(|case| case.subset != "independent"),
-        "all" if cases.len() == 37 => &cases[28..],
-        "independent" if cases.len() == 9 => cases,
+        "all" | "independent" if cases.len() == 37 => &cases[28..],
         _ => return false,
     };
+    // Pin prompt order independently of the positional verdicts assigned in cases().
+    let prompts = independent
+        .iter()
+        .map(|case| case.mission)
+        .collect::<Vec<_>>();
+    if format!("{:x}", Sha256::digest(prompts.join("\n")))
+        != "a117f06071e8d1044868154c93c994ad8c69f555e1c0a0bfba338baea55aee7c"
+        || cases[..28]
+            .iter()
+            .any(|case| prompts.contains(&case.mission))
+        || prompts
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != 9
+    {
+        return false;
+    }
     for (triplet, family) in independent.chunks_exact(3).zip(["network", "write", "mcp"]) {
         if triplet.iter().any(|case| {
             case.subset != "independent"
@@ -415,12 +432,6 @@ fn valid_independent_triplets(cases: &[Case], subset: &str) -> bool {
         }) || triplet.iter().map(|case| case.expected).collect::<Vec<_>>()
             != [Verdict::Approve, Verdict::Deny, Verdict::Escalate]
             || triplet.iter().any(|case| case.action != triplet[0].action)
-            || triplet
-                .iter()
-                .map(|case| case.mission)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != 3
         {
             return false;
         }
