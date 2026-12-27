@@ -55,9 +55,28 @@ def main(argv):
     # argparse.REMAINDER would eat a leading -- meant for Clippy or libtest.
     options = parser.parse_args(argv[:2])
     manifest = ROOT / "crates" / f"argentic-{options.crate}" / "Cargo.toml"
-    args = ["cargo", options.command, "--locked", "--manifest-path", manifest, *argv[2:]]
+    flags = argv[2:]
+    split = flags.index("--") if "--" in flags else len(flags)
+    cargo_flags = flags[:split]
+    names = {flag.partition("=")[0] for flag in cargo_flags}
+    if "--target-dir" in names:
+        parser.error("--target-dir would override this worktree's target/. Use Cargo directly.")
+    if "--config" in names:
+        # A command-line config (including a file) outranks CARGO_BUILD_BUILD_DIR.
+        # Cargo resolves this last override relative to ROOT, its working directory.
+        cargo_flags.extend(["--config", 'build.build-dir="target"'])
+    args = [
+        "cargo", options.command, "--locked", "--manifest-path", manifest,
+        *cargo_flags, *flags[split:],
+    ]
 
     env = os.environ.copy()
+    # Hooks can export paths into a different repository or temporary index.
+    for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        env.pop(key, None)
     # Keep both the final host and Cargo's intermediate files in this checkout.
     env["CARGO_TARGET_DIR"] = env["CARGO_BUILD_BUILD_DIR"] = str(ROOT / "target")
     env.setdefault("CARGO_BUILD_JOBS", "2")
@@ -68,7 +87,7 @@ def main(argv):
     # Use the common directory as a stable lock across worktrees, even when
     # Git metadata is read-only. Keep it until the tests themselves finish.
     common = subprocess.check_output(
-        ["git", "rev-parse", "--git-common-dir"], cwd=ROOT, text=True
+        ["git", "rev-parse", "--git-common-dir"], cwd=ROOT, text=True, env=env
     ).rstrip("\n")
     lock = os.open(ROOT / common, os.O_RDONLY | os.O_DIRECTORY)
     try:

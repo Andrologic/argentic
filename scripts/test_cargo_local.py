@@ -1,5 +1,6 @@
 """Local Cargo runs keep separate artifacts and serialize through test exit."""
 
+import io
 import os
 from pathlib import Path
 import runpy
@@ -34,7 +35,8 @@ class LocalCargoTests(unittest.TestCase):
             cargo.return_value.wait.return_value = 0
             self.run_cargo(["runtime", "test", "--", "--exact", test])
         self.git.assert_called_once_with(
-            ["git", "rev-parse", "--git-common-dir"], cwd=self.root, text=True
+            ["git", "rev-parse", "--git-common-dir"], cwd=self.root, text=True,
+            env=cargo.call_args.kwargs["env"],
         )
         args = cargo.call_args.args[0]
         self.assertEqual(args, [
@@ -48,6 +50,31 @@ class LocalCargoTests(unittest.TestCase):
         self.assertEqual(env["CARGO_BUILD_JOBS"], "2")
         self.assertEqual(env["RUST_TEST_THREADS"], "1")
         self.assertEqual(env["CARGO_PROFILE_DEV_DEBUG"], "0")
+
+    def test_inherited_git_paths_cannot_redirect_the_lock_or_tests(self):
+        inherited = dict.fromkeys(
+            ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"), "/other"
+        )
+        with patch.dict(os.environ, inherited), patch("subprocess.Popen") as cargo:
+            cargo.return_value.wait.return_value = 0
+            self.run_cargo(["core", "check"])
+        for command in (self.git, cargo):
+            self.assertTrue(inherited.keys().isdisjoint(command.call_args.kwargs["env"]))
+
+    def test_directory_options_apply_only_before_the_separator(self):
+        with patch("subprocess.Popen") as cargo:
+            cargo.return_value.wait.return_value = 0
+            for flags in (["--target-dir", "/other"], ["--target-dir=/other"]):
+                with self.assertRaises(SystemExit) as error, patch("sys.stderr", io.StringIO()):
+                    self.run_cargo(["runtime", "build", *flags])
+                self.assertEqual(error.exception.code, 2)
+            cargo.assert_not_called()
+            trailing = ["--", "--target-dir=/test", "--config", "example"]
+            config = ["--config", 'build.build-dir="/other"']
+            self.run_cargo(["core", "test", *config, *trailing])
+            self.assertEqual(cargo.call_args.args[0][5:], [
+                *config, "--config", 'build.build-dir="target"', *trailing,
+            ])
 
     def test_explicit_settings_and_clippy_separator_survive(self):
         settings = {

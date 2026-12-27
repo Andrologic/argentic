@@ -141,6 +141,9 @@ Il ajoute `--locked` et transmet les arguments suivants à Cargo. Pour chaque
 commande, il fixe `CARGO_TARGET_DIR` et `CARGO_BUILD_BUILD_DIR` au répertoire
 `target/` de la copie de travail. Les trois crates peuvent ainsi réutiliser les
 dépendances compatibles sans partager l’exécutable de l’hôte entre worktrees.
+Le script refuse `--target-dir` et maintient ce répertoire même si une option
+`--config` redéfinit `build.build-dir`. Les arguments après `--` restent
+inchangés. Pour choisir une autre cible, utilisez directement Cargo.
 
 Les commandes du script s’exécutent l’une après l’autre entre les worktrees
 du même dépôt Git, jusqu’à la fin des tests. En cas d’interruption (`Ctrl+C`,
