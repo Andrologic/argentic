@@ -5,11 +5,44 @@ import argparse
 import fcntl
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def run_cargo(args, env):
+    # A supervisor may cancel just the launcher. Forward cancellation to Cargo
+    # and its workers, keeping the worktree lock until Cargo actually exits.
+    process = None
+    interrupted = None
+
+    def forward(signum, _frame):
+        nonlocal interrupted
+        interrupted = signum
+        if process is not None and process.returncode is None:
+            try:
+                os.killpg(process.pid, signum)
+            except ProcessLookupError:
+                pass  # Cargo exited while the signal was being delivered.
+
+    previous = {
+        sig: signal.signal(sig, forward)
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        process = subprocess.Popen(args, cwd=ROOT, env=env, start_new_session=True)
+        if interrupted is not None:  # Cancellation arrived during startup.
+            forward(interrupted, None)
+        status = process.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    if interrupted is not None:
+        return 128 + interrupted
+    return status if status >= 0 else 128 - status
 
 
 def main(argv):
@@ -44,8 +77,7 @@ def main(argv):
         except BlockingIOError:
             print("Waiting for another Argentic Cargo command…", file=sys.stderr)
             fcntl.flock(lock, fcntl.LOCK_EX)
-        status = subprocess.call(args, cwd=ROOT, env=env)
-        return status if status >= 0 else 128 - status
+        return run_cargo(args, env)
     finally:
         os.close(lock)
 

@@ -143,8 +143,10 @@ commande, il fixe `CARGO_TARGET_DIR` et `CARGO_BUILD_BUILD_DIR` au répertoire
 dépendances compatibles sans partager l’exécutable de l’hôte entre worktrees.
 
 Les commandes du script s’exécutent l’une après l’autre entre les worktrees
-du même dépôt Git, jusqu’à la fin des tests. Les commandes Cargo directes et
-celles de l’éditeur restent indépendantes.
+du même dépôt Git, jusqu’à la fin des tests. En cas d’interruption (`Ctrl+C`,
+`SIGTERM` ou `SIGHUP`), le script transmet le signal au groupe de processus
+de Cargo et attend la fin de Cargo avant de libérer le verrou. Les commandes
+Cargo directes et celles de l’éditeur restent indépendantes.
 
 Par défaut, le script limite Cargo à deux tâches de compilation et libtest à un
 thread. Il désactive les informations de débogage du profil `dev` et conserve
