@@ -357,6 +357,11 @@ jobs:
                  }
                }' "$report"
           python3 scripts/check-policy-reports.py
+          python3 -B -m unittest discover -s scripts -p 'test_*.py'
+          for corpus in base independent all; do
+            cargo run --locked --manifest-path crates/argentic-runtime/Cargo.toml \
+              --features dev-support --example review-eval -- --check "$corpus"
+          done
 
       - name: Test approval boundary
         if: matrix.lane == 'support'

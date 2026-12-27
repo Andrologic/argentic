@@ -3447,3 +3447,28 @@ async fn edit_keeps_crlf_around_whitespace_and_exact_ranges() {
         "start\r\n  done\r\nstop\r\n"
     );
 }
+
+#[tokio::test]
+async fn edit_replaces_one_numeric_value_between_utf8_mixed_line_endings() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("source");
+    let registry = Arc::new(registry(fixture.path(), Some(Preset::Workspace), &[]));
+
+    for (source, expected) in [
+        (
+            "début\r\nvaleur=123\nfin\r\n",
+            "début\r\nvaleur=456\nfin\r\n",
+        ),
+        ("début\r\nvaleur=123\nfin", "début\r\nvaleur=456\nfin"),
+    ] {
+        fs::write(&path, source.as_bytes()).unwrap();
+        call(
+            &registry,
+            "edit",
+            json!({"path":"source","old_text":"123","new_text":"456"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+    }
+}
