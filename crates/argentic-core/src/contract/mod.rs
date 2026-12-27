@@ -97,7 +97,7 @@ pub(crate) fn create_with_agent(input: &Value, agent: &Object, agent_json: Value
             routes.set(choice.clone(), kind(value)?);
         }
     }
-    let none = s_none();
+    let none = s("none");
     let default = kind(if input.get("defaultInstructions").is_nullish() {
         &none
     } else {
@@ -177,9 +177,7 @@ pub(crate) fn create_with_agent(input: &Value, agent: &Object, agent_json: Value
         ("planFirst", plan),
     ]))
 }
-fn s_none() -> Value {
-    s("none")
-}
+
 pub(crate) fn copy(input: &Value) -> Result<Value> {
     let captured = create(&o([
         ("agentJson", input.get("agentJson").clone()),
