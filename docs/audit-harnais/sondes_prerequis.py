@@ -153,6 +153,8 @@ def replay(host, *, notices=False):
 
 
 def controls(host):
+    if not __debug__:
+        raise SystemExit("--controls requires Python assertions; disable -O and PYTHONOPTIMIZE")
     bench.check_shell_inputs(options("bench-fixture", 0, host))
     bench.check_campaign_summary()
     bench.check_accepted_answer()
