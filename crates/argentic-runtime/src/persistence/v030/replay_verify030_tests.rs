@@ -28,14 +28,17 @@ async fn fixture_with_plan(plan: FlowPlan030) -> (tempfile::TempDir, PathBuf, Fl
     )
     .await
     .unwrap();
+    // Commit the fixture schema once instead of syncing every DDL statement.
+    let mut schema = db.begin().await.unwrap();
     sqlx::raw_sql("CREATE TABLE engine_systems(system_id TEXT PRIMARY KEY,request_id TEXT);")
-        .execute(&mut db)
+        .execute(&mut *schema)
         .await
         .unwrap();
     sqlx::raw_sql(crate::sqlite::INITIAL_SCHEMA)
-        .execute(&mut db)
+        .execute(&mut *schema)
         .await
         .unwrap();
+    schema.commit().await.unwrap();
     let identity = FlowIdentity030 {
         system_start_id: "system".into(),
         flow_invocation_id: "invocation".into(),
