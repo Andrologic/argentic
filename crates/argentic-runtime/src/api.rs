@@ -377,23 +377,20 @@ impl HostState {
             }
             None => None,
         };
-        let owner = {
+        let identity = {
             let lease = self.start_lease().await?;
-            lease.owner(&input.scope.system_start_id)?
+            let owner = lease.owner(&input.scope.system_start_id)?;
+            let (capture, _) = flow::inspect_run_state(self, pool, &owner, &lease).await?;
+            if input.scope.source != capture.source {
+                return Err(crate::persistence::failure(
+                    "CORRELATION",
+                    "humanClock",
+                    "Public scope differs",
+                ));
+            }
+            capture.identity
         };
-        let inspection = flow::inspect_run(self.flow030(), self, pool, &owner).await?;
-        if input.scope.source != inspection.capture.source {
-            return Err(crate::persistence::failure(
-                "CORRELATION",
-                "humanClock",
-                "Public scope differs",
-            ));
-        }
-        let broker = self
-            .flow030()
-            .humans
-            .broker(self, pool, &inspection.capture.identity)
-            .await?;
+        let broker = self.flow030().humans.broker(self, pool, &identity).await?;
         let _operation = broker.operation.lock().await;
         if let Some(key) = &answer_key {
             if let Some(receipt) = key.read_receipt(pool, &input.scope.system_start_id).await? {
@@ -414,7 +411,7 @@ impl HostState {
             )
             .await?;
         broker.pump(self, &CancellationToken::new()).await?;
-        self.flow030().supervisors.wake(&owner.system_start_id);
+        self.flow030().supervisors.wake(&identity.system_start_id);
         Ok(HumanSubmissionReceipt { receipt })
     }
 }
