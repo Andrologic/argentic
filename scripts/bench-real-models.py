@@ -2463,6 +2463,8 @@ def main():
     parser.add_argument("--allow-missing-tools", action="store_true",
                         help="allow a partial --check-fixtures run when some tools are missing")
     args = parser.parse_args()
+    if args.check_fixtures and not __debug__:
+        parser.error("--check-fixtures requires Python assertions; disable -O and PYTHONOPTIMIZE")
     if args.metrics_only and args.check_fixtures:
         parser.error("--metrics-only applies to model campaigns, not --check-fixtures")
     if args.allow_missing_tools and not args.check_fixtures:

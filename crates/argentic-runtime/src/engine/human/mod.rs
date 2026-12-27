@@ -102,10 +102,6 @@ impl OwnedHumanWork030 {
     pub(crate) fn work_id(&self) -> &str {
         &self.reference.activation_id
     }
-    #[cfg(test)]
-    pub(crate) fn reference(&self) -> &WorkRef030 {
-        &self.reference
-    }
 }
 /// A delivery reservation is deliberately separate from the resolution. Re-read
 /// uncertain reservations; never send a second physical answer on restart.
@@ -125,10 +121,6 @@ impl ResolvedHumanDecision030 {
     }
     pub(crate) fn permits_delivery(&self) -> bool {
         self.resolution["expired"] != true && self.resolution["answer"]["decision"] == "yes"
-    }
-    #[cfg(test)]
-    pub(crate) fn payload(&self) -> &Value {
-        &self.payload
     }
     #[cfg(test)]
     pub(crate) fn kind(&self) -> &str {

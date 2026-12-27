@@ -1,7 +1,5 @@
 //! Executor-facing work and event APIs, with native admission and event persistence.
 
-#[cfg(test)]
-use super::dispatch::{self, JoinedOwnedAgent030};
 use super::flow;
 use crate::engine::{
     diagnostics::{self, Stage},
@@ -107,7 +105,7 @@ pub(crate) type SteerDeliveryPort030 = Arc<
 >;
 
 /// Bound to one admitted attempt. Adapters cannot forge a physicalEnded event;
-/// finish_agent_work030 obtains that fact from the native ownership registry.
+/// the supervisor obtains that fact from the native ownership registry.
 #[derive(Clone)]
 pub struct WorkEventSink030 {
     pub(crate) retry: super::admission::RetrySignal,
@@ -456,19 +454,6 @@ pub(crate) async fn start_agent_work030(
         operator,
         parked,
     })
-}
-
-#[cfg(test)]
-pub(crate) async fn finish_agent_work030(
-    host: &HostState,
-    pool: &SqlitePool,
-    tasks: &StreamTasks,
-    attempt: &FlowWorkAttempt030,
-    cancel: &CancellationToken,
-) -> Result<JoinedOwnedAgent030> {
-    let joined = dispatch::join_owned_agent030(tasks, attempt).await?;
-    flow_work_protocol030::finish_joined_agent030(host, pool, &joined, cancel).await?;
-    Ok(joined)
 }
 
 #[allow(
