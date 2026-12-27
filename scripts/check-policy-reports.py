@@ -242,6 +242,8 @@ def check_actions():
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Policy checks require Python assertions; disable -O and PYTHONOPTIMIZE")
     bench = run_path(str(Path(__file__).with_name("bench-real-models.py")))
     cases = {case.name: case for case in CASES}
     errors = measure(bench, cases["policy-refusal"], REFUSAL)
