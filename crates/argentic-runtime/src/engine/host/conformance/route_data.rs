@@ -116,7 +116,7 @@ pub(super) async fn replay(f: &Fixture, mut bun: Option<&mut BunHost>, name: &st
     eprintln!("ARGENTIC_ROUTE_DATA_CAPTURE {manifest}");
     manifest
 }
-pub(super) fn finish(scenarios: &[Value], native: usize, scripted: usize, compare_ts: bool) {
+pub(super) fn finish(scenarios: &[Value], native: usize, outside_slice: usize, compare_ts: bool) {
     assert_eq!(scenarios.len(), 37);
     let names = scenarios
         .iter()
@@ -146,7 +146,7 @@ pub(super) fn finish(scenarios: &[Value], native: usize, scripted: usize, compar
             "Expected operation absent: {operation}"
         );
     }
-    let manifest = json!({"scenarios":scenarios,"operations":counts,"N":native,"M":scripted,"K":0,"humanClockRust":if compare_ts {"strict-rust-ts"} else {"rust-production"},"clockEvents":clock_events});
+    let manifest = json!({"scenarios":scenarios,"operations":counts,"N":native,"M":outside_slice,"K":0,"humanClockRust":if compare_ts {"strict-rust-ts"} else {"rust-production"},"clockEvents":clock_events});
     eprintln!("ARGENTIC_ROUTE_DATA_CAPTURE_MANIFEST {manifest}");
     if let Some(dir) = std::env::var_os("ARGENTIC_ROUTE_DATA_CAPTURE_DIR") {
         std::fs::write(
