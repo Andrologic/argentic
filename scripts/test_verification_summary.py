@@ -48,12 +48,19 @@ class VerificationSummaryTests(unittest.TestCase):
             edit = turns[1]["tool_calls"]["notes"]
             for path, expected in (("./calc.py", "stale"), ("verify.py", "stale"),
                                    ("receipt.txt", "stale"), ("dir/../calc.py", "review"),
-                                   ("/workspace/calc.py", "review")):
+                                   ("/workspace/calc.py", "stale"), ("/workspace/notes.txt", "passed"),
+                                   ("/workspace-other/calc.py", "review")):
                 with self.subTest(path=path):
                     edit["arguments"]["path"] = path
                     self.assertEqual(trace.verification(case, root, turns, True)["evidence"], expected)
             edit.update(name="apply_patch", arguments={"patch_text": "*** Update File: calc.py\n"})
             self.assertEqual(trace.verification(case, root, turns, True)["evidence"], "stale")
+            for path in ("calc.py\r", " calc.py  ", " /workspace/calc.py \r"):
+                with self.subTest(patch_path=path):
+                    edit["arguments"] = {"patch_text": f"*** Update File: {path}\n"}
+                    proof = trace.verification(case, root, turns, True)
+                    self.assertTrue(proof["later_edit"])
+                    self.assertEqual(proof["evidence"], "stale")
             edit["arguments"] = {}
             self.assertEqual(trace.verification(case, root, turns, True)["evidence"], "review")
 

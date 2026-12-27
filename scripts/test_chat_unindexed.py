@@ -18,6 +18,17 @@ def observe(turn, calls, finish_reason=None):
 
 
 class ChatUnindexedTests(unittest.TestCase):
+    def test_only_first_choice_zero_contributes_calls_and_text(self):
+        def choice(index, name):
+            call = {"id": name, "function": {"name": name, "arguments": "{}"}}
+            return {"index": index, "delta": {"tool_calls": [call], "content": name}}
+
+        turn = {"path": BENCH["CHAT"]}
+        choices = [choice(1, "grep"), choice(0, "read"), choice(0, "list")]
+        Gateway.observe(turn, json.dumps({"choices": choices}).encode(), collect_text=True)
+        self.assertEqual(turn["tool_calls"], {0: {"id": "read", "name": "read", "arguments": "{}"}})
+        self.assertEqual(turn["text"], "read")
+
     def test_unindexed_calls_keep_distinct_ids_and_reuse_repeated_ids(self):
         turn = {"path": BENCH["CHAT"]}
         observe(turn, [{"id": "a", "function": {"name": "read", "arguments": "{}"}}])

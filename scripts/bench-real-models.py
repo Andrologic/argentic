@@ -675,7 +675,10 @@ class Gateway(BaseHTTPRequestHandler):
                 "input": usage.get("input_tokens", usage.get("prompt_tokens")),
                 "output": usage.get("output_tokens", usage.get("completion_tokens")),
             }
-        for choice in event.get("choices") or []:
+        # Match the native Chat decoder, including its default for omitted indices.
+        choice = next((item for item in event.get("choices") or []
+                       if isinstance(item, dict) and item.get("index", 0) == 0), None)
+        if choice is not None:
             if choice.get("finish_reason"):
                 turn["finish"] = choice["finish_reason"]
             delta = choice.get("delta") or {}
@@ -1262,6 +1265,8 @@ def check_public_response(public, output, events):
     finished_by = "submit" if details["finished_by"] == "submit" else "turnEnded"
     if (public is None or public["finishedBy"] != finished_by
             or public["text"] != (final or None)
+            or not isinstance(public.get("results"), dict)
+            or not all(isinstance(raw, str) for raw in public["results"].values())
             or {key: strict_json(raw) for key, raw in public["results"].items()} != output["results"]):
         raise ValueError("Host response disagrees with the accepted turn")
 
@@ -1752,11 +1757,12 @@ def check_accepted_answer():
         raw = '{"text":"","results":' + results + '}'
         response = {"finishedBy": "submit", "text": None, "results": {"value": original}}
         check_public_response(response, raw, journal)
-        try:
-            check_public_response(response | {"results": {"value": changed}}, raw, journal)
-        except ValueError:
-            continue
-        raise AssertionError("accepted a changed JSON type or numeric value")
+        for invalid in (changed, json.loads(original)):
+            try:
+                check_public_response(response | {"results": {"value": invalid}}, raw, journal)
+            except ValueError:
+                continue
+            raise AssertionError("accepted a changed JSON format, type or numeric value")
     # The ordinary observation path uses the same strict decoder as the public
     # response check. A mismatched receipt stays unknown, while an exact token
     # match remains a positive answer check.

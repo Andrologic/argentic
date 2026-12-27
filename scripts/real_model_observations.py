@@ -468,7 +468,11 @@ class ToolObservations:
                         ambiguous_edit = True
                     else:
                         for path in paths:
-                            target = PurePosixPath(path) if isinstance(path, str) else None
+                            # Patch headers are trimmed by the native parser. Direct
+                            # write and edit paths preserve literal whitespace.
+                            if name == "apply_patch":
+                                path = path.strip()
+                            target = PurePosixPath(path.removeprefix("/workspace/")) if isinstance(path, str) else None
                             if not target or not target.parts or target.is_absolute() or ".." in target.parts:
                                 ambiguous_edit = True
                             elif str(target) in {"calc.py", "verify.py", "receipt.txt"}:
