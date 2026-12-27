@@ -394,7 +394,10 @@ impl WorkBroker030 {
             input_digest: format!("sha256:{:x}", Sha256::digest(&bytes)),
             input,
         };
+        #[cfg(any(test, feature = "dev-support"))]
         let raw_job = serde_json::to_string(&job)?;
+        #[cfg(not(any(test, feature = "dev-support")))]
+        let raw_job = String::new();
         let input = job.input;
         let raw = self
             .native
