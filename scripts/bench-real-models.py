@@ -681,9 +681,29 @@ class Gateway(BaseHTTPRequestHandler):
             delta = choice.get("delta") or {}
             if collect_text and (text := delta.get("content")):
                 turn["text"] = turn.get("text", "") + text
-            for call in delta.get("tool_calls") or []:
+            for position, call in enumerate(delta.get("tool_calls") or []):
                 function = call.get("function") or {}
-                index = call.get("index", 0)
+                index = call.get("index")
+                if index is None:
+                    unindexed_positions = turn.setdefault("_unindexed_tool_positions", {})
+                    current = unindexed_positions.get(position, position)
+                    call_id = call.get("id") or ""
+                    if call_id:
+                        existing = next((key for key, value in turn.get("tool_calls", {}).items()
+                                         if value.get("id") == call_id), None)
+                        if existing is not None:
+                            index = existing
+                        elif (turn.get("tool_calls", {}).get(current, {}).get("id")
+                              and turn["tool_calls"][current]["id"] != call_id):
+                            index = next((candidate for candidate in range(position, 128)
+                                          if candidate not in turn.get("tool_calls", {})), 128)
+                        else:
+                            index = current
+                        unindexed_positions[position] = index
+                    else:
+                        index = current
+                if type(index) is not int or not 0 <= index < 128:
+                    continue
                 entry = turn.setdefault("tool_calls", {}).setdefault(
                     index, {"id": "", "name": "", "arguments": ""},
                 )
@@ -700,10 +720,13 @@ class Gateway(BaseHTTPRequestHandler):
             snapshot = response.get("output")
             for index, item in enumerate(snapshot if isinstance(snapshot, list) else []):
                 if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
-                    turn.setdefault("tool_calls", {})[index] = {
-                        "id": item.get("call_id"), "name": item.get("name"),
-                        "arguments": item.get("arguments", item.get("input", "")),
-                    }
+                    calls = turn.setdefault("tool_calls", {})
+                    entry = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                    entry["id"] = item.get("call_id") or entry["id"]
+                    entry["name"] = item.get("name") or entry["name"]
+                    arguments = item.get("arguments", item.get("input"))
+                    if arguments is not None:
+                        entry["arguments"] = arguments
         if kind in ("response.output_item.added", "response.output_item.done"):
             item = event.get("item", {})
             if item.get("type") in ("function_call", "custom_tool_call"):
@@ -716,12 +739,17 @@ class Gateway(BaseHTTPRequestHandler):
                 if item.get("name"):
                     entry["name"] = item["name"]
                 arguments = item.get("arguments", item.get("input"))
-                if arguments:
+                if arguments is not None and (kind == "response.output_item.done" or not entry["arguments"]):
                     entry["arguments"] = arguments
-        elif kind in ("response.function_call_arguments.delta", "response.custom_tool_call_input.delta"):
-            calls = turn.get("tool_calls", {})
-            if (index := event.get("output_index", 0)) in calls:
-                calls[index]["arguments"] += event.get("delta", "")
+        elif kind in ("response.function_call_arguments.delta", "response.function_call_arguments.done",
+                      "response.custom_tool_call_input.delta"):
+            calls = turn.setdefault("tool_calls", {})
+            index = event.get("output_index", 0)
+            entry = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+            if kind == "response.function_call_arguments.done":
+                entry["arguments"] = event.get("arguments", entry["arguments"])
+            else:
+                entry["arguments"] += event.get("delta", "")
         if turn.get("tool_calls"):
             turn["tool_calls"] = dict(sorted(turn["tool_calls"].items()))
         if kind in ("response.failed", "error") or (
@@ -1227,20 +1255,14 @@ def input_error(args, case, runner, directory, repo):
 
 def check_public_response(public, output, events):
     """Compare the public accepted turn with the independently reconstructed delivery."""
-    from real_model_observations import delivery
+    from real_model_observations import delivery, strict_json
 
-    def exact_json(raw):
-        # A tagged number cannot compare equal to a boolean or lose precision.
-        def number(token):
-            return ("number", token)
-        return json.loads(raw, parse_int=number, parse_float=number)
-
-    output = exact_json(output if isinstance(output, str) else json.dumps(output))
-    details, final, _, _ = delivery(events, output, True, decode_results=exact_json)
+    output = strict_json(output)
+    details, final, _, _ = delivery(events, output, True)
     finished_by = "submit" if details["finished_by"] == "submit" else "turnEnded"
     if (public is None or public["finishedBy"] != finished_by
             or public["text"] != (final or None)
-            or {key: exact_json(raw) for key, raw in public["results"].items()} != output["results"]):
+            or {key: strict_json(raw) for key, raw in public["results"].items()} != output["results"]):
         raise ValueError("Host response disagrees with the accepted turn")
 
 
@@ -1289,6 +1311,8 @@ def observe_run(args, case, runner, repetition, api_key, *, differential=False):
                 result = {"error": str(failure)}
         with gateway.turn_lock:
             turns, relay_failure = gateway.turns, gateway.failure
+            for turn in turns:
+                turn.pop("_unindexed_tool_positions", None)
             observed = gateway.agent_tests.copy() if gateway.agent_tests is not None else None
         elapsed = round(time.monotonic() - start, 3)
         # A valid initial view cannot excuse a later change to a read-only
@@ -1733,6 +1757,21 @@ def check_accepted_answer():
         except ValueError:
             continue
         raise AssertionError("accepted a changed JSON type or numeric value")
+    # The ordinary observation path uses the same strict decoder as the public
+    # response check. A mismatched receipt stays unknown, while an exact token
+    # match remains a positive answer check.
+    for original, changed in (("1", "true"), ("1.00000000000000001", "1.0")):
+        numeric_case = replace(case, submission="report", exact_answer=None, check_answer=True)
+        numeric_output = '{"text":"","results":{"report":"answer","value":' + original + '}}'
+        numeric_receipt = {"text": "", "resultsJson": '{"report":"answer","value":' + original + '}'}
+        numeric_events = [
+            ({"kind": "visibleText", "messageId": "turn-1", "textParts": [""]}, {"kind": "waiting"}),
+            ({"kind": "submit", "callId": "turn-1-0"}, {"kind": "accepted", "output": numeric_receipt}),
+            ({"kind": "physicalEnded"}, {"kind": "finished", "outcome": "success", "output": numeric_receipt}),
+        ]
+        assert score(numeric_case, journal=numeric_events, delivered=numeric_output)[0] is True
+        mismatch = numeric_output.replace('"value":' + original, '"value":' + changed)
+        assert score(numeric_case, journal=numeric_events, delivered=mismatch)[0] is None
     for mismatch in (None, public | {"text": output["text"]}, public | {"results": {}},
                      public | {"finishedBy": "turnEnded"}):
         try:

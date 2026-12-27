@@ -40,20 +40,23 @@ class ToolFragmentsTests(unittest.TestCase):
             1: {"id": "call_b", "name": "second", "arguments": "{\"y\":2}"},
         })
 
-    def test_responses_done_without_arguments_keeps_streamed_arguments(self):
-        turn = {"path": BENCH["RESPONSES"]}
-        observe(turn, {"type": "response.output_item.added", "output_index": 0,
-                       "item": {"type": "function_call", "call_id": "call_a", "name": "shell",
-                                "arguments": ""}})
-        observe(turn, {"type": "response.function_call_arguments.delta", "output_index": 0,
-                       "delta": "{\"command\":\"pwd\"}"})
-        observe(turn, {"type": "response.output_item.done", "output_index": 0,
-                       "item": {"type": "function_call", "call_id": "call_a", "name": "shell"}})
-        observe(turn, {"type": "response.completed", "response": {"output": []}})
-
-        self.assertEqual(turn["tool_calls"][0], {
-            "id": "call_a", "name": "shell", "arguments": "{\"command\":\"pwd\"}",
-        })
+    def test_responses_item_done_without_arguments_preserves_stream(self):
+        item = {"type": "function_call", "call_id": "call_a", "name": "shell"}
+        arguments = '{"command":"pwd"}'
+        added = {"type": "response.output_item.added", "output_index": 0, "item": item | {"arguments": ""}}
+        delta = {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": arguments}
+        done = {"type": "response.function_call_arguments.done", "output_index": 0, "arguments": arguments}
+        for sequence in ([added, delta], [added, done], [added, delta | {"delta": arguments[:6]}, done],
+                         [delta, added], [done, added], [delta, added | {"item": item | {"arguments": arguments[:6]}}]):
+            with self.subTest(sequence=sequence):
+                turn = {"path": BENCH["RESPONSES"]}
+                for event in sequence:
+                    observe(turn, event)
+                observe(turn, {"type": "response.output_item.done", "output_index": 0, "item": item})
+                observe(turn, {"type": "response.completed", "response": {}})
+                self.assertEqual(turn["tool_calls"], {
+                    0: {"id": "call_a", "name": "shell", "arguments": arguments},
+                })
 
 
 if __name__ == "__main__":

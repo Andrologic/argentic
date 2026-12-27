@@ -47,7 +47,8 @@ class CompoundVerificationTests(unittest.TestCase):
         for changes in ({"capture_limited": True}, {"next_cursor": "more"}):
             page = shell_reply("1\n") | changes
             self.assertEqual(self.evaluate("python3 verify.py; echo $?", page)["diagnostics"], [])
-        for marker in ("[Shell output truncated]", "[Full output not retained: artifact byte budget exhausted.]"):
+        for marker in ("[Shell output truncated]", "[Full output not retained: artifact byte budget exhausted.]",
+                       "[Shell output capture limit reached]", "[truncated]"):
             self.assertEqual(self.evaluate("python3 verify.py; echo $?", shell_reply(marker + "\n1\n"))["diagnostics"], [])
         self.assertEqual(self.evaluate("python3 verify.py; echo $?", shell_reply("1\n") | {"output_error": "capture lost"})["diagnostics"], [])
         self.assertEqual(self.evaluate("python3 verify.py; echo $?", shell_reply("1"))["diagnostics"], [])

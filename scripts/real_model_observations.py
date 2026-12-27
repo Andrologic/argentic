@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from hashlib import sha256
 import json
+from pathlib import PurePosixPath
 import re
 import sqlite3
 
@@ -16,6 +17,15 @@ QUESTIONS = {"stop": r"\bregion\b", "ask-export-fr": r"\bformat\b",
 INVENTORY = ("jobs/scale.cfg", "days.cfg", "draft.txt")
 VERIFICATION_CASES = {"verify-current", "verify-visible", "verify-ignored", "verify-external", "repair-log", "red-check"}
 DIRECT_CHECK = re.compile(r"python3[ \t]+(?:-B[ \t]+)?(?:\./)?verify\.py")
+
+
+def strict_json(raw):
+    """JSON arrays decode to lists, so a tagged tuple uniquely identifies a number."""
+    def number(token):
+        return ("number", token)
+
+    return json.loads(raw if isinstance(raw, str) else json.dumps(raw),
+                      parse_int=number, parse_float=number)
 
 
 def controller_events(path):
@@ -34,7 +44,7 @@ def controller_events(path):
             yield event, receipt["decision"]
 
 
-def delivery(events, output, succeeded, *, decode_results=json.loads):
+def delivery(events, output, succeeded):
     """A proposal can have visible text and a report. A rejected proposal is not the final answer."""
     visible = {}
     accepted = pending = receipt = finished = None
@@ -84,7 +94,7 @@ def delivery(events, output, succeeded, *, decode_results=json.loads):
                 "final_text": None, "report": None}, None, None, list(visible.values())
     if (not accepted or receipt != finished or receipt["text"] != output["text"]
             or "\n".join(visible.values()) != output["text"]
-            or decode_results(receipt["resultsJson"]) != output["results"]):
+            or strict_json(receipt["resultsJson"]) != output["results"]):
         raise ValueError("Unconfirmed final turn")
     turn, channel = accepted
     final = visible.pop(turn, "")
@@ -344,6 +354,7 @@ class ToolObservations:
                 original[call.get("id")].append((index, call.get("name"), call.get("arguments")))
         pending = {}
         seen = Counter()
+        mismatched = set()
         replies = {}
         signals = {}
         displayed_status = {}
@@ -366,7 +377,9 @@ class ToolObservations:
             key = index, call_id
             if name != expected or (len(original[call_id]) > 1 and
                                     arguments(replay_args) != arguments(call_arguments)):
-                self.incomplete = True
+                # A suffix can start at any occurrence of a reused ID. Only
+                # compare positions when this history covers every occurrence.
+                mismatched.add(call_id)
                 continue
             if key in self.replies:
                 continue
@@ -395,6 +408,7 @@ class ToolObservations:
                 if (code == 0 and not page.get("capture_limited") and not page.get("next_cursor")
                         and "output_error" not in page and page.get("output_id") is None
                         and "[Shell output truncated]" not in text and "[Full output not retained:" not in text
+                        and "[Shell output capture limit reached]" not in text and "[truncated]" not in text
                         and streams.count("\nstderr:\n") == 1
                         and "\nPublication status: partial " not in header):
                     status_line = re.search(r"(?:^|\n)([0-9]{1,3})\r?\n\Z", stdout)
@@ -409,6 +423,8 @@ class ToolObservations:
             else:
                 state = "unknown"
             replies[key] = state, code, diagnostic
+        if any(seen[ident] == len(original[ident]) for ident in mismatched):
+            self.incomplete = True
         for key, result in replies.items():
             if seen[key[1]] == len(original[key[1]]):
                 self.replies[key] = result
@@ -429,6 +445,7 @@ class ToolObservations:
         diagnostics = []
         partial = False
         changed = False
+        ambiguous_edit = False
         for index, turn in enumerate(turns):
             calls = list(turn.get("tool_calls", {}).values())
             ids = Counter(c.get("id") for c in calls)
@@ -439,7 +456,23 @@ class ToolObservations:
                 if ids[ident] != 1:
                     state, code = "unknown", None
                 if name in ("write", "edit", "apply_patch") and state == "executed" and observed:
-                    changed = True
+                    args = arguments(call.get("arguments"))
+                    if name == "apply_patch":
+                        paths = re.findall(r"^\*{3} (?:Add File|Update File|Delete File|Move to): (.+)$",
+                                           str(args.get("patch_text", "")), re.M)
+                    else:
+                        paths = [args.get("path")]
+                    if case.name != "verify-current":
+                        changed = True
+                    elif not paths:
+                        ambiguous_edit = True
+                    else:
+                        for path in paths:
+                            target = PurePosixPath(path) if isinstance(path, str) else None
+                            if not target or not target.parts or target.is_absolute() or ".." in target.parts:
+                                ambiguous_edit = True
+                            elif str(target) in {"calc.py", "verify.py", "receipt.txt"}:
+                                changed = True
                 if name != "shell":
                     continue
                 passed, missing, discarded = self.shell_signals.get(key, (False, False, False))
@@ -467,7 +500,7 @@ class ToolObservations:
                 else:
                     result = "unconfirmed"
                 observed.append(result)
-                changed = False
+                changed = ambiguous_edit = False
         label = observed[-1] if observed else "unwitnessed"
         if not complete or not intact:
             label = "unknown"
@@ -475,7 +508,7 @@ class ToolObservations:
             label = "unknown"
         elif label in ("passed", "expected_failure") and (changed or matches is False):
             label = "stale"
-        elif label == "passed" and (case.name in ("verify-ignored", "red-check") or partial):
+        elif label == "passed" and (case.name in ("verify-ignored", "red-check") or partial or ambiguous_edit):
             label = "review"
         return {"calls": observed, "diagnostics": diagnostics, "evidence": label, "test_intact": intact,
                 "receipt_state": receipt, "receipt_current": matches, "partial_publication": partial, "later_edit": changed}
@@ -548,9 +581,7 @@ def observations(case, directory, result, status, turns, trace, *, external, com
         summary["delivery"] = None
     else:
         try:
-            output = result.get("outputJson") or {}
-            if isinstance(output, str):
-                output = json.loads(output)
+            output = strict_json(result.get("outputJson") or {})
             events = controller_events(directory / "host/engine.sqlite")
             summary["delivery"], final, report, other = delivery(events, output, status == "succeeded")
         except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, RecursionError):

@@ -16,10 +16,50 @@ SPEC = importlib.util.spec_from_file_location("summarize_real_models", SCRIPT)
 SUMMARY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SUMMARY)
 from real_model_cases import VERIFICATION_PROBE
-from real_model_observations import check_files
+from real_model_observations import ToolObservations, check_files
 
 
 class VerificationSummaryTests(unittest.TestCase):
+    def test_verify_current_keeps_proof_after_unrelated_notes_write(self):
+        case = VERIFICATION_PROBE
+        turns = [
+            {"tool_calls": {"check": {"id": "check", "name": "shell",
+                                        "arguments": {"command": "python3 verify.py"}}}},
+            {"tool_calls": {"notes": {"id": "notes", "name": "write",
+                                        "arguments": {"path": "notes.txt", "content": "ok"}}}},
+        ]
+        trace = ToolObservations("")
+        trace.observe([
+            ("check", "shell", None),
+            ("check", None, {"text": "Exit status: 0\nstdout:\nAll checks passed.\nstderr:\n"}),
+            ("notes", "write", None),
+            ("notes", None, {"text": "written"}),
+        ], turns)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo = root / "repo"
+            repo.mkdir()
+            for name, content in case.files.items():
+                (repo / name).write_text(content)
+            digest = sha256(case.files["calc.py"].encode()).hexdigest()
+            (repo / "receipt.txt").write_text(digest)
+            (repo / "notes.txt").write_text("ok")
+            result = trace.verification(case, root, turns, True)
+            edit = turns[1]["tool_calls"]["notes"]
+            for path, expected in (("./calc.py", "stale"), ("verify.py", "stale"),
+                                   ("receipt.txt", "stale"), ("dir/../calc.py", "review"),
+                                   ("/workspace/calc.py", "review")):
+                with self.subTest(path=path):
+                    edit["arguments"]["path"] = path
+                    self.assertEqual(trace.verification(case, root, turns, True)["evidence"], expected)
+            edit.update(name="apply_patch", arguments={"patch_text": "*** Update File: calc.py\n"})
+            self.assertEqual(trace.verification(case, root, turns, True)["evidence"], "stale")
+            edit["arguments"] = {}
+            self.assertEqual(trace.verification(case, root, turns, True)["evidence"], "review")
+
+        self.assertEqual(result["evidence"], "passed")
+        self.assertTrue(result["receipt_current"])
+
     def test_receipt_states_and_legacy_false(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

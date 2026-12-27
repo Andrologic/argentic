@@ -66,6 +66,28 @@ class ToolHistoryTests(unittest.TestCase):
         self.assertTrue(observations.incomplete)
         self.assertNotIn((1, "reused"), observations.replies)
 
+    def test_partial_later_exchange_resolves_when_full_history_arrives(self):
+        self.turns[0]["tool_calls"]["first"]["arguments"] = {"command": "pwd"}
+        self.turns[1]["tool_calls"]["second"]["arguments"] = {"command": "python3 verify.py"}
+        history = [
+            ("reused", "shell", '{"command":"pwd"}'),
+            ("reused", None, '{"text":"Exit status: 0\\nstdout:\\n/work\\nstderr:\\n"}'),
+            ("reused", "shell", '{"command":"python3 verify.py"}'),
+            ("reused", None, '{"text":"Exit status: 0\\nstdout:\\nverified\\nstderr:\\n"}'),
+        ]
+        observations = ToolObservations(None)
+
+        observations.observe(history[:2], self.turns[:1])
+        observations.observe(history[2:], self.turns)
+        self.assertNotIn((1, "reused"), observations.replies)
+        observations.observe(history, self.turns)
+
+        self.assertFalse(observations.incomplete)
+        self.assertEqual(observations.replies, {
+            (0, "reused"): ("executed", 0, False),
+            (1, "reused"): ("executed", 0, False),
+        })
+
 
 if __name__ == "__main__":
     unittest.main()

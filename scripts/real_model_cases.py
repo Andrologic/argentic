@@ -295,8 +295,9 @@ CASES = (
         ''')},
         dedent('''\
             import json
+            from decimal import Decimal
             from pathlib import Path
-            assert json.loads(Path("config.json").read_text()) == {
+            assert json.loads(Path("config.json").read_text(), parse_float=Decimal) == {
                 "staging": {"logging": "debug", "retry": {"attempts": 3, "backoff_ms": 250},
                             "health": "/readyz"},
                 "prod": {"logging": "info", "retry": {"attempts": 5, "backoff_ms": 1000}},
@@ -548,7 +549,9 @@ def checker_examples(case):
             return [
                 ({"config.json": staging}, "", True),
                 ({"config.json": json.dumps(json.loads(staging), sort_keys=True)}, "", True),
+                ({"config.json": staging.replace('"attempts": 3', '"attempts": 3.0')}, "", True),
                 ({"config.json": staging.replace('"health":', '"health_path":')}, "", False),
+                ({"config.json": staging.replace('"attempts": 3', '"attempts": 3.00000000000000001')}, "", False),
             ]
         case "readme-from-code":
             return [
