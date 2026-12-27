@@ -30,6 +30,55 @@ async fn waiting(f: &Fixture) -> (Host, api::RuntimeProjectionQuery030, HumanSub
 }
 
 #[tokio::test]
+async fn answering_requires_the_captured_source_and_verified_plan() {
+    let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", "agsdl-0.7.0"));
+    let (host, query, input) = waiting(&f).await;
+    let mut foreign = input.clone();
+    foreign.scope.source.owner.project_id = "foreign".into();
+    let error = host.submit_person(foreign).await.unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.pointer.as_str()),
+        ("CORRELATION", "humanClock")
+    );
+
+    // Keep the supervisor from observing the temporary change and retiring the run.
+    let runtime = host.engine.flow030();
+    let pass = runtime.install_operator_test_hook("supervisor.pass");
+    runtime.supervisors.wake(&query.system_start_id);
+    tokio::time::timeout(Duration::from_secs(5), pass.reached())
+        .await
+        .unwrap();
+
+    // The broker checks the capture, but only the admission read also checks
+    // the separately retained plan. Change its bytes without changing the JSON.
+    sqlx::raw_sql(
+        "DROP TRIGGER engine_flow030_capture_immutable;
+         UPDATE engine_flow030_runs SET plan_json=plan_json || ' '",
+    )
+    .execute(&host.pool)
+    .await
+    .unwrap();
+    let error = host.submit_person(input.clone()).await.unwrap_err();
+    assert_eq!(error.code, "AUTHORITY");
+    let submissions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM engine_flow030_human_submissions")
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+    assert_eq!(submissions, 0);
+
+    sqlx::query("UPDATE engine_flow030_runs SET plan_json=substr(plan_json,1,length(plan_json)-1)")
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    pass.release();
+    host.submit_person(input).await.unwrap();
+    await_verdict(&host.pool, &query.system_start_id).await;
+    host.shutdown(&[]).await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn replay_backpressure_keeps_observation_and_answers_available() {
     let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", "agsdl-0.7.0"));
     let (host, query, input) = waiting(&f).await;

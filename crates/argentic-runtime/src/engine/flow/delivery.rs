@@ -159,17 +159,7 @@ pub(crate) async fn deliver030(
     #[cfg(test)]
     host.flow030().operator_test_yield("delivery.inspect").await;
     let (capture, pump_clock) = {
-        let (_gate, mut tx, capture) = begin_run_inspection(host, pool, &owner, &lease).await?;
-        let authority = Authority {
-            runtime: host.flow030(),
-            lease: &lease,
-            owner: owner.clone(),
-        };
-        let state = flow_store030::read_state_tx(&mut tx, &authority, &capture.identity)
-            .await
-            .map_err(store_error)?;
-        tx.commit().await?;
-        lease.ensure_live()?;
+        let (capture, state) = inspect_run_state(host, pool, &owner, &lease).await?;
         (capture, !state.stopping && state.verdict.is_none())
     };
     if capture.source != request.scope.source

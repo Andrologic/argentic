@@ -1787,8 +1787,14 @@ Each submitted flow decision must match the resolution in its original
 clock receipt. A binary decision or a protocol question must match its
 opening ticket before the host presents it or records a submission.
 If these checks fail, the row reports `status: "unavailable"` and omits
-`flowJson`. Do not infer a choice from that row. Run `verify` to check
+`flowJson`. Do not infer a choice from that row.
+
+For a new answer, the host checks the retained capture, plan, current
+flow state and evidence for the selected request. It does not scan every
+past event and settled effect. A submission can therefore succeed even
+when an unrelated historical record is damaged. Run `verify` to check
 the retained journal.
+
 Question answers use `{"kind":"question","answerJson":"..."}`. These are person
 submissions, not callbacks authorizing a physical response. The engine correlates
 and consumes them under its existing guards. A final result is validated by the
