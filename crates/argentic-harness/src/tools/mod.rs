@@ -7,6 +7,11 @@ mod shell;
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
+pub use shell::linux::launcher::linux_workspace_command;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub use shell::mcp as linux_mcp;
 #[cfg(all(
     target_os = "linux",

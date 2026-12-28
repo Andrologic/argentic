@@ -13,6 +13,7 @@ pub(crate) use sessions::{captured_observation, require_delivery};
 
 pub use crate::agsdl_host_argentic030::{
     ArgenticAdapter030, ArgenticConfig030, CliAdapter030, CliConfig030, CliHarness030,
+    ProviderCredentials030,
 };
 pub use crate::engine::flow::operator::AgentOperator030;
 pub use crate::engine::flow::FlowWorkAttempt030;

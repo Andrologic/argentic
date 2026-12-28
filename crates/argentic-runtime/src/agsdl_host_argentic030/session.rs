@@ -296,10 +296,13 @@ impl RestartCheckpoint<'_> {
             let model = super::required(frozen, "modelName")?
                 .parse()
                 .map_err(|_| unavailable())?;
-            let (_, key) = executor.config.provider(&model, executor.http.clone())?;
+            let (_, key) = executor
+                .config
+                .provider(&model, executor.http.clone())
+                .await?;
             let provider = ProviderCredential {
                 root: executor.host.root(),
-                value: key.as_deref(),
+                value: key.as_deref().map(String::as_str),
             };
             let raw: Vec<u8> = sqlx::query_scalar(
                 "SELECT history FROM engine_argentic_session_checkpoints

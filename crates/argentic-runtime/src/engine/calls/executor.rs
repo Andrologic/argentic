@@ -9,7 +9,7 @@ use crate::{
     engine::mcp_http::{self as http, RemoteMcp},
     engine::runtime::HostExecutor030,
     host::{HostContext, HostPolicyLease, ProjectPolicyLease},
-    permissions::{Preset, RequestedPermissions},
+    permissions::{requested_allows_exact_mcp, Preset, RequestedPermissions},
     persistence::{
         dto::EngineOwner, failure, flow030::FlowEffect030, start030::StartCapture030, Result,
     },
@@ -24,6 +24,12 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) mod linux_command;
 
 pub(crate) struct CallExecutor030 {
     pub config: HostContext,
@@ -119,8 +125,19 @@ impl HostExecutor030 for CallExecutor030 {
                         // Keep approved configuration leases until the synchronous spawn.
                         let project_id = &inspection.capture.source.owner.project_id;
                         let (global, project) = lock_call_policy(&config, project_id).await?;
-                        let grant = require_current_call_policy(&global, &project)
-                            .and_then(|()| grant(config.root(), &inspection.capture, &prepared));
+                        let grant =
+                            CallPermission::new(&inspection.capture, CallTarget::of(&prepared))
+                                .and_then(|permission| {
+                                    let grant = grant(
+                                        config.root(),
+                                        &inspection.capture,
+                                        &prepared,
+                                        &permission,
+                                        &global,
+                                        &project,
+                                    )?;
+                                    Ok((grant, permission))
+                                });
                         #[cfg(test)]
                         host.flow030()
                             .operator_test_yield("call.before_launch")
@@ -138,7 +155,7 @@ impl HostExecutor030 for CallExecutor030 {
                                             transport::CallError::new(&e.code, e.message)
                                         })
                                     })
-                                    .and_then(|grant| {
+                                    .and_then(|(grant, permission)| {
                                         transport.start(
                                             grant,
                                             prepared.clone(),
@@ -156,6 +173,7 @@ impl HostExecutor030 for CallExecutor030 {
                                                     owned_attempt.clone(),
                                                     config.clone(),
                                                     project_id.clone(),
+                                                    permission,
                                                 ),
                                             },
                                         )
@@ -338,25 +356,102 @@ async fn prepared(pool: &SqlitePool, attempt: &CallAttempt030) -> Result<Prepare
     Ok(serde_json::from_str(&raw)?)
 }
 
+/// What a call step reaches, as written in the retained source.
+#[derive(Clone, Copy)]
+enum CallTarget<'a> {
+    Command,
+    Mcp { server: &'a str, tool: &'a str },
+}
+
+impl<'a> CallTarget<'a> {
+    fn of(prepared: &'a PreparedCall030) -> Self {
+        match prepared {
+            PreparedCall030::Command { .. } => Self::Command,
+            PreparedCall030::Mcp { server, tool, .. } => Self::Mcp { server, tool },
+        }
+    }
+}
+
+/// How the current policy admitted a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallAccess {
+    /// Every layer is the `workspace` preset over a writable project.
+    Workspace,
+    /// An exact rule admitted one remote MCP tool. It grants no local access.
+    ExactRemoteMcp,
+}
+
+/// The captured side of a call's authority, reused for every live check.
+struct CallPermission {
+    captured: RequestedPermissions,
+    writable: bool,
+    /// Server and tool of a call to a declared HTTP server.
+    remote: Option<(String, String)>,
+}
+
+impl CallPermission {
+    fn new(capture: &StartCapture030, target: CallTarget<'_>) -> Result<Self> {
+        let private: Value = serde_json::from_str(&capture.private_capture_json)?;
+        let captured: Value = serde_json::from_str(
+            private["callPermissionsJson"]
+                .as_str()
+                .ok_or_else(|| failure("PERMISSION", "call", "Call permissions missing"))?,
+        )?;
+        let permissions = serde_json::from_value(captured["agsdlHostPermissions"].clone())
+            .map_err(|_| failure("PERMISSION", "call", "Call permissions are invalid"))?;
+        let remote = match target {
+            // A read-only project does not restrict a remote tool, but any
+            // other run mode, such as planning, still refuses every call.
+            CallTarget::Mcp { server, tool } if captured["mode"] == "Implement" => {
+                let document = argentic_core::durable_json::value(&capture.authored_source)?;
+                document["mcpServers"][server]["url"]
+                    .is_string()
+                    .then(|| (server.to_owned(), tool.to_owned()))
+            }
+            _ => None,
+        };
+        Ok(Self {
+            captured: permissions,
+            writable: !crate::tool_policy::agsdl_native_read_only(&captured),
+            remote,
+        })
+    }
+}
+
+/// Admit a call against the captured host ceiling and both live ones.
+///
+/// Every layer must be the `workspace` preset over a writable project, or, for
+/// a remote MCP tool only, each layer must grant that tool and at least one of
+/// them must name it exactly.
 fn require_current_call_policy(
+    permission: &CallPermission,
     global: &HostPolicyLease,
     project: &ProjectPolicyLease,
-) -> Result<()> {
-    if !matches!(
+) -> Result<CallAccess> {
+    let layers = [
+        &permission.captured,
         global.permissions(),
-        RequestedPermissions::Preset(Preset::Workspace)
-    ) || !matches!(
-        project.agsdl_host_permissions,
-        RequestedPermissions::Preset(Preset::Workspace)
-    ) || project.tools.read_only
-    {
-        return Err(failure(
-            "PERMISSION",
-            "call",
-            "Calls require current host and project workspace permissions",
-        ));
+        &project.agsdl_host_permissions,
+    ];
+    let workspace = |layer: &RequestedPermissions| {
+        matches!(layer, RequestedPermissions::Preset(Preset::Workspace))
+    };
+    if permission.writable && !project.tools.read_only && layers.iter().all(|l| workspace(l)) {
+        return Ok(CallAccess::Workspace);
     }
-    Ok(())
+    if let Some((server, tool)) = &permission.remote {
+        let exact = |layer: &RequestedPermissions| {
+            requested_allows_exact_mcp(layer, server, tool).unwrap_or(false)
+        };
+        if layers.iter().all(|l| workspace(l) || exact(l)) && layers.iter().any(|l| exact(l)) {
+            return Ok(CallAccess::ExactRemoteMcp);
+        }
+    }
+    Err(failure(
+        "PERMISSION",
+        "call",
+        "Calls require host and project workspace permissions, or an exact rule for a remote MCP tool",
+    ))
 }
 
 async fn lock_call_policy(
@@ -380,8 +475,18 @@ pub(crate) fn qualify_restart(
     capture: &StartCapture030,
     policy: &(HostPolicyLease, ProjectPolicyLease),
 ) -> Result<()> {
-    require_current_call_policy(&policy.0, &policy.1)?;
     check_workspace(&captured_call_scope(capture)?)?;
+    // Exact command approvals admit the commands of this plan and nothing else.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    let exact_commands = linux_command::qualify(capture, &policy.0, &policy.1)?;
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    let exact_commands = false;
     let document = argentic_core::durable_json::value(&capture.authored_source)?;
     let registry = argentic_core::durable_json::value(&capture.registry_json)?;
     let capabilities = registry["hostCapabilities"]
@@ -402,11 +507,24 @@ pub(crate) fn qualify_restart(
     // executable steps and require no transport capabilities.
     let plan: crate::persistence::flow030::FlowPlan030 =
         serde_json::from_str(&capture.compiled_plan_json)?;
+    if !plan.steps.iter().any(|step| step.r#type == "call") {
+        let permission = CallPermission::new(capture, CallTarget::Command)?;
+        require_current_call_policy(&permission, &policy.0, &policy.1)?;
+    }
     for step in &plan.steps {
         if step.r#type != "call" {
             continue;
         }
         let call = argentic_core::durable_json::value(&step.declaration_json)?;
+        // Recovery can reach any step, so one refused target refuses the run.
+        let target = match (call["mcp"]["server"].as_str(), call["mcp"]["tool"].as_str()) {
+            (Some(server), Some(tool)) => CallTarget::Mcp { server, tool },
+            _ => CallTarget::Command,
+        };
+        if !(exact_commands && matches!(target, CallTarget::Command)) {
+            let permission = CallPermission::new(capture, target)?;
+            require_current_call_policy(&permission, &policy.0, &policy.1)?;
+        }
         let required = if let Some(server) = call["mcp"]["server"].as_str() {
             let declaration = &document["mcpServers"][server];
             if let Some(url) = declaration["url"].as_str() {
@@ -428,43 +546,39 @@ pub(crate) fn qualify_restart(
     Ok(())
 }
 
-/// Calls have no agent permissions to borrow. The captured host ceiling must
-/// explicitly allow workspace access.
+/// Calls have no agent permissions to borrow. [CallPermission] holds the
+/// captured host ceiling that must admit them.
 fn captured_call_scope(capture: &StartCapture030) -> Result<Value> {
     let private: Value = serde_json::from_str(&capture.private_capture_json)?;
-    let scope: Value = serde_json::from_str(
+    Ok(serde_json::from_str(
         private["callScopeJson"]
             .as_str()
             .ok_or_else(|| failure("PERMISSION", "call", "Call scope missing"))?,
-    )?;
-    let captured: Value = serde_json::from_str(
-        private["callPermissionsJson"]
-            .as_str()
-            .ok_or_else(|| failure("PERMISSION", "call", "Call permissions missing"))?,
-    )?;
-    if captured["agsdlHostPermissions"] != "workspace"
-        || crate::tool_policy::agsdl_native_read_only(&captured)
-    {
-        return Err(failure(
-            "PERMISSION",
-            "call",
-            "Calls require approved workspace permissions and a writable project",
-        ));
-    }
-    Ok(scope)
+    )?)
 }
 
 fn grant(
     data: &Path,
     capture: &StartCapture030,
     prepared: &PreparedCall030,
+    permission: &CallPermission,
+    global: &HostPolicyLease,
+    project: &ProjectPolicyLease,
 ) -> Result<CommandGrant> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if let PreparedCall030::Command { command, .. } = prepared {
+        return linux_command::grant(capture, command, global, project);
+    }
+    let access = require_current_call_policy(permission, global, project)?;
     let scope = captured_call_scope(capture)?;
     let mcp = match prepared {
         PreparedCall030::Mcp { server, .. } => Some(server.as_str()),
         PreparedCall030::Command { .. } => None,
     };
-    workspace_grant(data, capture, &scope, mcp, true)
+    workspace_grant(data, capture, &scope, mcp, access == CallAccess::Workspace)
 }
 
 pub(crate) fn agent_mcp_grant(
@@ -586,21 +700,24 @@ fn remote_tool_admission(
     attempt: CallAttempt030,
     config: HostContext,
     project_id: String,
+    permission: CallPermission,
 ) -> raw_mcp::ToolAdmission {
+    let permission = std::sync::Arc::new(permission);
     std::sync::Arc::new(move |identity| {
-        let (host, pool, owner, attempt, config, project_id) = (
+        let (host, pool, owner, attempt, config, project_id, permission) = (
             host.clone(),
             pool.clone(),
             owner.clone(),
             attempt.clone(),
             config.clone(),
             project_id.clone(),
+            permission.clone(),
         );
         Box::pin(async move {
             let admit = async {
                 let authority = NativeCallAuthority030::capture(&host, &owner).await?;
                 let policy = lock_call_policy(&config, &project_id).await?;
-                require_current_call_policy(&policy.0, &policy.1)?;
+                require_current_call_policy(&permission, &policy.0, &policy.1)?;
                 let gate = host
                     .run_admission_lock(&owner.system_start_id)
                     .lock_owned()
@@ -864,17 +981,10 @@ fn start_transport(
         PreparedCall030::Command { command, .. } => {
             let program = Path::new("/bin/sh");
             let args = ["-c".into(), command.clone()];
-            #[cfg(all(test, target_os = "linux"))]
-            let fixture = tests::call_bwrap_fixture(&grant, program, &args);
-            #[cfg(not(all(test, target_os = "linux")))]
-            let fixture = None;
-            let command = match fixture {
-                Some(command) => command,
-                None => grant
-                    .sandbox
-                    .command(program, &args, &grant.workspace, &grant.environment)
-                    .map_err(transport::CallError::transport)?,
-            };
+            let command = grant
+                .sandbox
+                .command(program, &args, &grant.workspace, &grant.environment)
+                .map_err(transport::CallError::transport)?;
             #[cfg(target_os = "linux")]
             let child = match config.private_data_root() {
                 Some(root) => crate::process::ContainedBackgroundProcess::spawn_with_reap_witness(
@@ -1380,71 +1490,193 @@ fn no_human() -> transport::CallError {
 mod tests {
     use super::*;
 
-    // Exercise the real transport and reaper on Linux without enabling Linux
-    // Command Calls in production. The crash fixture runs in its own test binary.
-    #[cfg(target_os = "linux")]
-    pub(super) fn call_bwrap_fixture(
-        grant: &CommandGrant,
-        program: &Path,
-        args: &[String],
-    ) -> Option<tokio::process::Command> {
-        let bwrap = std::env::var_os("ARGENTIC_CALL_STOP_BWRAP")?;
-        let mut command = crate::process::background_tokio_command(bwrap);
-        command
-            .env_clear()
-            .args([
-                "--unshare-user",
-                "--unshare-net",
-                "--unshare-ipc",
-                "--unshare-uts",
-            ])
-            .args(["--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin"])
-            .args([
-                "--ro-bind",
-                "/lib",
-                "/lib",
-                "--ro-bind-try",
-                "/lib64",
-                "/lib64",
-            ])
-            .args(["--dev", "/dev", "--proc", "/proc", "--bind"])
-            .arg(&grant.workspace)
-            .args([
-                "/workspace",
-                "--chdir",
-                "/workspace",
-                "--setenv",
-                "PATH",
-                "/usr/bin:/bin",
-            ])
-            .args([
-                "/bin/sh",
-                "-c",
-                "printf 'MACRO_SEATBELT_STARTED_V1\n'; exec \"$@\"",
-                "fixture",
-            ])
-            .arg(program)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        Some(command)
+    fn permission(captured: serde_json::Value, target: CallTarget<'_>) -> CallPermission {
+        permission_in("Implement", captured, target)
+    }
+
+    fn permission_in(
+        mode: &str,
+        captured: serde_json::Value,
+        target: CallTarget<'_>,
+    ) -> CallPermission {
+        let mut permissions = crate::test_context::captured_permissions();
+        permissions["mode"] = mode.into();
+        permissions["agsdlHostPermissions"] = captured;
+        let capture = serde_json::from_value(serde_json::json!({
+            "identity":{"systemStartId":"s","flowInvocationId":"f","snapshotId":"n","epoch":"e"},
+            "source":{"owner":{"projectId":"project","planId":"p","branch":"b"},
+                "revision":"1","sourceSha256":"0"},
+            "versions":{"snapshot":"s","contract":"c","compiler":"c","runtime":"r",
+                "registry":"r","profile":"p"},
+            "authoredSource":r#"{"mcpServers":{"docs":{"url":"https://docs.example/mcp"},
+                "local":{"command":["/bin/server"]}}}"#,
+            "compiledPlanJson":"{}","registryJson":"{}",
+            "privateCaptureJson":serde_json::json!({
+                "callPermissionsJson":permissions.to_string()}).to_string(),
+        }))
+        .unwrap();
+        CallPermission::new(&capture, target).unwrap()
+    }
+
+    const SEARCH: CallTarget<'static> = CallTarget::Mcp {
+        server: "docs",
+        tool: "search",
+    };
+
+    fn rules(preset: &str, rules: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"preset":preset,"rules":rules})
+    }
+
+    /// Apply one policy to the captured, host and project layers.
+    async fn admit(
+        layers: [serde_json::Value; 3],
+        read_only: bool,
+        target: CallTarget<'_>,
+    ) -> Option<CallAccess> {
+        let root = tempfile::tempdir().unwrap();
+        let (config, policy) = crate::test_context::context_with_policy(root.path().to_owned());
+        let [captured, host, project] = layers;
+        policy
+            .set_ceiling(serde_json::from_value(host).unwrap())
+            .await;
+        policy
+            .set_project(serde_json::from_value(project).unwrap())
+            .await;
+        policy.set_project_read_only(read_only);
+        let (global, project) = lock_call_policy(&config, "project").await.unwrap();
+        require_current_call_policy(&permission(captured, target), &global, &project).ok()
+    }
+
+    #[tokio::test]
+    async fn exact_remote_mcp_rule_is_required_through_every_ceiling() {
+        use serde_json::json;
+        let exact = rules(
+            "read-only",
+            json!([{"action":"mcp","match":"docs/search","effect":"allow"}]),
+        );
+        let same = |layer: &serde_json::Value| [layer.clone(), layer.clone(), layer.clone()];
+        let granted = Some(CallAccess::ExactRemoteMcp);
+        assert_eq!(admit(same(&exact), true, SEARCH).await, granted);
+        assert_eq!(admit(same(&exact), false, SEARCH).await, granted);
+        // A broader workspace layer keeps its rights under an exact layer.
+        for at in 0..3 {
+            let mut layers = same(&json!("workspace"));
+            layers[at] = exact.clone();
+            assert_eq!(admit(layers, true, SEARCH).await, granted, "{at}");
+        }
+
+        for target in [
+            CallTarget::Command,
+            CallTarget::Mcp {
+                server: "docs",
+                tool: "write",
+            },
+            CallTarget::Mcp {
+                server: "other",
+                tool: "search",
+            },
+        ] {
+            assert_eq!(admit(same(&exact), false, target).await, None);
+        }
+        // A local server never uses the exact rule, even when one names it.
+        let local = rules(
+            "workspace",
+            json!([{"action":"mcp","match":"local/search","effect":"allow"}]),
+        );
+        let target = CallTarget::Mcp {
+            server: "local",
+            tool: "search",
+        };
+        assert_eq!(admit(same(&local), false, target).await, None);
+
+        let allow = json!({"action":"mcp","match":"docs/search","effect":"allow"});
+        let refused = [
+            json!("read-only"),
+            json!("full"),
+            rules("workspace", json!([])),
+            rules("workspace", json!([{"action":"mcp","effect":"allow"}])),
+            rules(
+                "read-only",
+                json!([{"action":"mcp","match":"docs","effect":"allow"}]),
+            ),
+            rules(
+                "read-only",
+                json!([{"action":"mcp","match":"docs/*","effect":"allow"}]),
+            ),
+            rules(
+                "read-only",
+                json!([{"action":"mcp","match":"docs/search","effect":"ask"}]),
+            ),
+            rules(
+                "read-only",
+                json!([{"action":"network","match":"docs/search","effect":"allow"}]),
+            ),
+            rules(
+                "read-only",
+                json!([allow, {"action":"mcp","match":"docs/*","effect":"deny"}]),
+            ),
+            rules(
+                "read-only",
+                json!([{"action":"mcp","match":"docs","effect":"ask"}, allow]),
+            ),
+            rules(
+                "read-only",
+                json!([{"action":"mcp","effect":"deny"}, allow]),
+            ),
+            rules(
+                "read-only",
+                json!([allow, {"action":"mcp","match":"","effect":"allow"}]),
+            ),
+        ];
+        for layer in refused {
+            for at in 0..3 {
+                let mut layers = same(&exact);
+                layers[at] = layer.clone();
+                assert_eq!(admit(layers, false, SEARCH).await, None, "{at}: {layer}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_calls_keep_requiring_a_writable_project_in_implement_mode() {
+        use serde_json::json;
+        let workspace = || [json!("workspace"), json!("workspace"), json!("workspace")];
+        let local = CallTarget::Mcp {
+            server: "local",
+            tool: "search",
+        };
+        for target in [CallTarget::Command, local, SEARCH] {
+            assert_eq!(
+                admit(workspace(), false, target).await,
+                Some(CallAccess::Workspace)
+            );
+            assert_eq!(admit(workspace(), true, target).await, None);
+        }
+        let exact = rules(
+            "read-only",
+            json!([{"action":"mcp","match":"docs/search","effect":"allow"}]),
+        );
+        assert!(permission_in("Plan", exact.clone(), SEARCH)
+            .remote
+            .is_none());
+        assert!(permission_in("Implement", exact, SEARCH).remote.is_some());
     }
 
     #[tokio::test]
     async fn remote_handoff_policy_requires_both_current_workspace_grants() {
         let root = tempfile::tempdir().unwrap();
         let (config, policy) = crate::test_context::context_with_policy(root.path().to_owned());
+        let permission = permission("workspace".into(), SEARCH);
         policy
             .set_project(RequestedPermissions::Preset(Preset::Workspace))
             .await;
         let (global, project) = lock_call_policy(&config, "project").await.unwrap();
-        assert!(require_current_call_policy(&global, &project).is_err());
+        assert!(require_current_call_policy(&permission, &global, &project).is_err());
         drop((global, project));
 
         policy.workspace().await;
         let (global, project) = lock_call_policy(&config, "project").await.unwrap();
-        assert!(require_current_call_policy(&global, &project).is_ok());
+        assert!(require_current_call_policy(&permission, &global, &project).is_ok());
         let mut revoke =
             std::pin::pin!(policy.set_project(RequestedPermissions::Preset(Preset::ReadOnly)));
         assert!(futures::poll!(&mut revoke).is_pending());
@@ -1452,6 +1684,6 @@ mod tests {
         revoke.await;
 
         let (global, project) = lock_call_policy(&config, "project").await.unwrap();
-        assert!(require_current_call_policy(&global, &project).is_err());
+        assert!(require_current_call_policy(&permission, &global, &project).is_err());
     }
 }

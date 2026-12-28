@@ -52,7 +52,9 @@ async fn crash(root: &Path, remote: Option<std::net::SocketAddr>) -> ! {
         None => {
             let script = r#"(
                 setsid --wait /bin/sh -c '
-                    echo "$$" > entered
+                    exec 9>alive
+                    flock -x 9 || exit 1
+                    echo ready > entered
                     for i in $(seq 1 400); do test -e release && exit 0; sleep .05; done
                     exit 1
                 ' &
@@ -184,10 +186,6 @@ async fn run_crashed_host(
     if let Some(boundary) = boundary {
         child.env(CRASH_BOUNDARY, boundary);
     }
-    #[cfg(target_os = "linux")]
-    if remote.is_none() {
-        child.env("ARGENTIC_CALL_STOP_BWRAP", bwrap().unwrap());
-    }
     let output = tokio::time::timeout(Duration::from_secs(40), child.output())
         .await
         .unwrap()
@@ -284,9 +282,12 @@ async fn local_call_reconciles_after_the_orphan_reaper_confirms_end() {
         .path();
     assert_eq!(std::fs::read(&witness).unwrap(), Vec::<u8>::new());
     let workspace = path.parent().unwrap().join("workspace");
-    let descendant = std::fs::read_to_string(workspace.join("entered")).unwrap();
-    let proc = Path::new("/proc").join(descendant.trim());
-    assert!(proc.exists());
+    // A namespace PID cannot be queried in the host's /proc.
+    let alive = std::fs::File::open(workspace.join("alive")).unwrap();
+    assert!(matches!(
+        alive.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
     std::fs::write(workspace.join("release"), "").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while std::fs::read(&witness).unwrap() != [1] {
@@ -295,7 +296,7 @@ async fn local_call_reconciles_after_the_orphan_reaper_confirms_end() {
     })
     .await
     .unwrap();
-    assert!(!proc.exists());
+    alive.try_lock().expect("orphan still holds its lock");
     let error = host.resolve_stop(&pool, resolution()).await.unwrap_err();
     assert_eq!(error.code, "STALE_REFERENCE");
     let page = host.runtime_projection(&pool, query, None).await.unwrap();

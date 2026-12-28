@@ -382,9 +382,36 @@ impl Fixture {
         };
         let mut permissions = crate::test_context::captured_permissions();
         permissions["agsdlHostPermissions"] = json!("workspace");
+        // Call fixtures can capture a narrower host ceiling or project.
+        for (key, value) in fixture["capturedPermissions"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            permissions[key] = value.clone();
+        }
         let permissions = permissions.to_string();
         let capture = StartCapture030 { identity:identity.clone(), source:serde_json::from_value(source.clone()).unwrap(), versions:serde_json::from_value(serde_json::to_value(&plan.versions).unwrap()).unwrap(),
             authored_source:authored, compiled_plan_json:plan_json, registry_json:registry.to_string(), private_capture_json:json!({"format":"macro-native-flow-capture/030","callPermissionsJson":permissions,"callScopeJson":scope.to_string()}).to_string() };
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let capture = if let Some(commands) = fixture.get("linuxReadOnlyCommands") {
+            let mut capture = capture;
+            let mut private: Value = serde_json::from_str(&capture.private_capture_json).unwrap();
+            private["linuxReadOnlyCommands"] = commands.clone();
+            if fixture.get("capturedPermissions").is_none() {
+                private["callPermissionsJson"] = json!(json!({
+                    "agsdlHostPermissions":"read-only", "mode":"Plan", "readOnly":true
+                })
+                .to_string());
+            }
+            capture.private_capture_json = private.to_string();
+            capture
+        } else {
+            capture
+        };
         let pool = if memory {
             crate::sqlite::memory().await.unwrap()
         } else {

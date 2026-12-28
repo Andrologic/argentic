@@ -45,6 +45,11 @@ pub struct ProjectPolicyLease {
     pub tools: ProjectToolPolicy,
     /// Approved permissions for the project’s AgSDL execution.
     pub agsdl_host_permissions: RequestedPermissions,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) read_only_commands: Option<Vec<String>>,
     _guard: Box<dyn Send + Sync>,
 }
 impl ProjectPolicyLease {
@@ -57,14 +62,35 @@ impl ProjectPolicyLease {
         Self {
             tools,
             agsdl_host_permissions,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            read_only_commands: None,
             _guard: Box::new(guard),
         }
+    }
+    /// Restrict direct Linux command calls to these exact, read-only scripts.
+    /// The caller must retain the approval lock in this lease. An empty list
+    /// revokes all commands. Agent and MCP permissions are unchanged.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub fn with_read_only_commands(mut self, commands: Vec<String>) -> Self {
+        self.read_only_commands = Some(commands);
+        self
     }
 }
 /// An approved host permission ceiling held under its original guard.
 pub struct HostPolicyLease {
     permissions: RequestedPermissions,
     fingerprint: String,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) read_only_commands: Option<Vec<String>>,
     _guard: Box<dyn Send + Sync>,
 }
 impl HostPolicyLease {
@@ -77,6 +103,11 @@ impl HostPolicyLease {
         Self {
             permissions,
             fingerprint,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            read_only_commands: None,
             _guard: Box::new(guard),
         }
     }
@@ -87,6 +118,17 @@ impl HostPolicyLease {
     /// Borrow the opaque fingerprint of the locked policy.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+    /// Restrict direct Linux command calls to these exact, read-only scripts.
+    /// The caller must retain the approval lock in this lease. An empty list
+    /// revokes all commands. Agent and MCP permissions are unchanged.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub fn with_read_only_commands(mut self, commands: Vec<String>) -> Self {
+        self.read_only_commands = Some(commands);
+        self
     }
 }
 

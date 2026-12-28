@@ -560,6 +560,99 @@ pub(in crate::tools::shell) fn launch<Guard>(
     Ok(sandbox)
 }
 
+/// Build a one-shot, offline /bin/sh call for an already authorized workspace.
+/// The runtime owns the process tree and must consume the Landlock startup
+/// marker before accepting output. No host paths are resolved from user text.
+pub fn linux_workspace_command(
+    workspace: Arc<File>,
+    script: &str,
+    read_only: bool,
+) -> io::Result<Command> {
+    let helper = RELAY.ok_or_else(|| io::Error::other("Missing Linux Landlock helper"))?;
+    let mut relay = tempfile::tempfile()?;
+    relay.write_all(helper)?;
+    relay.rewind()?;
+    let mut filter = tempfile::tempfile()?;
+    seccomp::write_filter(&mut filter, false)?;
+
+    let mut child = Command::new(super::binary().map_err(io::Error::other)?);
+    child
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args([
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--as-pid-1",
+            "--new-session",
+            "--die-with-parent",
+            "--cap-drop",
+            "ALL",
+        ]);
+    const RUNTIME: [&str; 5] = ["/bin", "/usr/bin", "/lib", "/usr/lib", "/lib64"];
+    for path in RUNTIME {
+        child.args(["--ro-bind-try", path, path]);
+    }
+    child
+        .args([
+            "--dev-bind",
+            "/dev/null",
+            "/dev/null",
+            if read_only {
+                "--ro-bind-fd"
+            } else {
+                "--bind-fd"
+            },
+        ])
+        .arg(workspace.as_raw_fd().to_string())
+        .arg("/workspace")
+        .args(["--perms", "0555", "--file"])
+        .arg(relay.as_raw_fd().to_string())
+        .args([
+            "/run/argentic-shell-relay",
+            "--remount-ro",
+            "/",
+            "--chdir",
+            "/workspace",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--seccomp",
+        ])
+        .arg(filter.as_raw_fd().to_string())
+        .args(["--", "/run/argentic-shell-relay", "0", "--require-landlock"]);
+    for path in RUNTIME {
+        child.args(["--read-only", path]);
+    }
+    child.args([
+        "--read-only",
+        "/dev/null",
+        if read_only {
+            "--read-only"
+        } else {
+            "--writable"
+        },
+        "/workspace",
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+    ]);
+    // SAFETY: Keep all three files alive until spawn. Only fcntl runs after fork.
+    unsafe {
+        child.pre_exec(move || {
+            inheritable(workspace.as_raw_fd())?;
+            inheritable(relay.as_raw_fd())?;
+            inheritable(filter.as_raw_fd())
+        });
+    }
+    Ok(child)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
