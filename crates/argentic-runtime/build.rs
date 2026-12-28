@@ -1,5 +1,7 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        // No Swift inputs on this target. Avoid Cargo's package-wide fallback.
+        println!("cargo:rerun-if-changed=build.rs");
         return;
     }
     let source = "src/content_io/macos_launcher.swift";

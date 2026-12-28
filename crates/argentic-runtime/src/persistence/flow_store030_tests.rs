@@ -58,7 +58,6 @@ impl Authority030 for Owner {
 }
 
 const SCHEMA: &str = r#"
-PRAGMA foreign_keys=ON;
 CREATE TABLE test_flow_owner(system_id TEXT PRIMARY KEY,epoch TEXT NOT NULL);
 INSERT INTO test_flow_owner VALUES('system','owner-1');
 CREATE TABLE engine_systems(system_id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL);
@@ -77,13 +76,23 @@ fn owner() -> Owner {
         allow_effect: true,
     }
 }
-async fn db() -> SqliteConnection {
-    let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
-    sqlx::raw_sql(SCHEMA).execute(&mut db).await.unwrap();
-    sqlx::raw_sql(include_str!("../../tests/fixtures/030_execution_flow.sql"))
-        .execute(&mut db)
+async fn install_schema(db: &mut SqliteConnection) {
+    // SQLite ignores changes to foreign_keys inside a transaction.
+    sqlx::query("PRAGMA foreign_keys=ON")
+        .execute(&mut *db)
         .await
         .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(SCHEMA).execute(&mut *tx).await.unwrap();
+    sqlx::raw_sql(include_str!("../../tests/fixtures/030_execution_flow.sql"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+async fn db() -> SqliteConnection {
+    let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    install_schema(&mut db).await;
     db
 }
 async fn initialize(db: &mut SqliteConnection) {
@@ -567,11 +576,7 @@ async fn concurrent_claimers_cannot_both_receive_the_same_effect() {
         .create_if_missing(true)
         .busy_timeout(Duration::from_secs(5));
     let mut first = SqliteConnection::connect_with(&options).await.unwrap();
-    sqlx::raw_sql(SCHEMA).execute(&mut first).await.unwrap();
-    sqlx::raw_sql(include_str!("../../tests/fixtures/030_execution_flow.sql"))
-        .execute(&mut first)
-        .await
-        .unwrap();
+    install_schema(&mut first).await;
     begin(&mut first).await;
     initialize(&mut first).await;
     let receipt = match apply_tx(&mut first, &owner(), &enter()).await.unwrap() {
