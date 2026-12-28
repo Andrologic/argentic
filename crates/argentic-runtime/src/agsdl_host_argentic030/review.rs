@@ -56,6 +56,8 @@ pub(super) struct ModelReviewer {
 
 #[cfg(any(test, feature = "dev-support"))]
 mod evaluation;
+#[cfg(feature = "dev-support")]
+pub use evaluation::evaluate_review_set;
 #[cfg(any(test, feature = "dev-support"))]
 pub use evaluation::evaluate_reviews;
 

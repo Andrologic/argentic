@@ -116,7 +116,8 @@ jobs:
         with:
           # The runtime depends on the other two crates. All three builds share target/.
           workspaces: crates/argentic-runtime -> ../../target
-          key: ${{ matrix.lane }}-${{ hashFiles('crates/*/Cargo.lock', 'crates/*/Cargo.toml', '.github/workflows/ci.yml') }}
+          # Bump the profile version when changing Cargo profiles or build flags.
+          key: ${{ matrix.lane }}-v1-${{ hashFiles('crates/*/Cargo.lock', 'crates/*/Cargo.toml') }}
           cache-bin: false
           # PR caches are scoped to their merge ref. Main has a separate cache.
           save-if: ${{ inputs.suite != 'reader' && (github.event_name == 'pull_request' || github.event_name == 'push') }}
@@ -274,18 +275,28 @@ jobs:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
         run: cargo test --locked --release --features agsdl-content-qa --test content_reader
 
-      - name: Test argentic-runtime
+      - name: Test operator controls
+        if: runner.os == 'Linux' && inputs.suite != 'reader' && matrix.lane == 'runtime'
+        working-directory: crates/argentic-runtime
+        run: python3 -B tests/support/test_operate.py
+
+      - name: Compile argentic-runtime tests
         if: inputs.suite != 'reader' && matrix.lane == 'runtime'
         working-directory: crates/argentic-runtime
         env: &runtime-tests
           # Windows conformance scenarios can hit the timeline deadline with an unoptimized runtime.
           CARGO_PROFILE_TEST_OPT_LEVEL: ${{ (runner.os == 'Linux' || (runner.os == 'Windows' && matrix.lane == 'runtime')) && '1' || '0' }}
           CARGO_PROFILE_TEST_DEBUG: ${{ runner.os == 'Linux' && 'line-tables-only' || '0' }}
+        run: cargo test --locked --all-targets --no-run ${{ runner.os == 'Linux' && '--features agsdl-engine-qa' || '' }}
+
+      - name: Test argentic-runtime
+        if: inputs.suite != 'reader' && matrix.lane == 'runtime'
+        working-directory: crates/argentic-runtime
+        env: *runtime-tests
         run: |
           cargo_args=(--locked --all-targets)
           test_args=(--test-threads=1)
           if [[ "$RUNNER_OS" == Linux ]]; then
-            python3 -B tests/support/test_operate.py
             cargo_args+=(--features agsdl-engine-qa)
             # Run this test in the measurement step to expose its output.
             test_args+=(--skip idle_history_round_trips_provider_replay)
@@ -295,7 +306,14 @@ jobs:
             test_args+=(--skip agsdl030_conformance_all_37_scenarios)
           fi
           cargo test "${cargo_args[@]}" -- "${test_args[@]}"
-          cargo test --locked --doc
+
+      # Linux builds the runtime suite with QA features. Keep the default-feature
+      # doctests alongside the other default-feature builds in the support job.
+      - name: Test argentic-runtime documentation
+        if: inputs.suite != 'reader' && ((runner.os == 'Linux' && matrix.lane == 'support') || (runner.os != 'Linux' && matrix.lane == 'runtime'))
+        working-directory: crates/argentic-runtime
+        env: *runtime-tests
+        run: cargo test --locked --doc
 
       - name: Measure idle Argentic instance memory
         if: runner.os == 'Linux' && inputs.suite != 'reader' && matrix.lane == 'runtime'
@@ -339,6 +357,11 @@ jobs:
                  }
                }' "$report"
           python3 scripts/check-policy-reports.py
+          python3 -B -m unittest discover -s scripts -p 'test_*.py'
+          for corpus in base independent all; do
+            cargo run --locked --manifest-path crates/argentic-runtime/Cargo.toml \
+              --features dev-support --example review-eval -- --check "$corpus"
+          done
 
       - name: Test approval boundary
         if: matrix.lane == 'support'

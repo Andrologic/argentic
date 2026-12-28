@@ -606,15 +606,27 @@ async fn in_root_symlinks_recheck_targets_and_reject_escapes_and_hardlinks() {
         root.join("absolute"),
     )
     .unwrap();
+    fs::write(root.join("src/alias-hidden.txt"), "alias marker").unwrap();
     let registry = Arc::new(registry(
         &root,
         Some(Preset::Workspace),
-        &[Rule {
+        &["src/restricted.txt", "dir-link/alias-hidden.txt"].map(|pattern| Rule {
             action: Action::Read,
-            pattern: Some("src/restricted.txt".into()),
+            pattern: Some(pattern.into()),
             effect: Effect::Deny,
-        }],
+        }),
     ));
+    let direct = call(&registry, "list", json!({"path":"src"}))
+        .await
+        .unwrap();
+    assert!(direct.contains("alias-hidden.txt"));
+    assert!(!direct.contains("restricted.txt"));
+    let alias = call(&registry, "list", json!({"path":"dir-link"}))
+        .await
+        .unwrap();
+    assert!(alias.contains("readme.txt"));
+    assert!(!alias.contains("alias-hidden.txt"));
+    assert!(!alias.contains("restricted.txt"));
     for name in ["relative", "absolute", "dir-link/readme.txt"] {
         let response = call(&registry, "read", json!({"path":name})).await.unwrap();
         assert!(response.contains("public marker"), "{name}");
@@ -3434,4 +3446,29 @@ async fn edit_keeps_crlf_around_whitespace_and_exact_ranges() {
         fs::read_to_string(&path).unwrap(),
         "start\r\n  done\r\nstop\r\n"
     );
+}
+
+#[tokio::test]
+async fn edit_replaces_one_numeric_value_between_utf8_mixed_line_endings() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("source");
+    let registry = Arc::new(registry(fixture.path(), Some(Preset::Workspace), &[]));
+
+    for (source, expected) in [
+        (
+            "début\r\nvaleur=123\nfin\r\n",
+            "début\r\nvaleur=456\nfin\r\n",
+        ),
+        ("début\r\nvaleur=123\nfin", "début\r\nvaleur=456\nfin"),
+    ] {
+        fs::write(&path, source.as_bytes()).unwrap();
+        call(
+            &registry,
+            "edit",
+            json!({"path":"source","old_text":"123","new_text":"456"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+    }
 }

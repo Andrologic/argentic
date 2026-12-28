@@ -78,6 +78,78 @@ def usage_cells(attempts):
             total("input"), total("output")]
 
 
+def verification_cells(attempts):
+    """Count verification observations without inferring execution from a receipt."""
+    final = Counter()
+    observed = Counter()
+    receipts = Counter()
+    ambiguous = 0
+    for row in attempts.values():
+        verification = (row.get("observations") or {}).get("verification")
+        if not isinstance(verification, dict):
+            continue
+        calls = verification.get("calls")
+        final_call = calls[-1] if isinstance(calls, list) and calls else "unwitnessed"
+        if not isinstance(final_call, str):
+            final_call = "unknown"
+        final[final_call] += 1
+        evidence = verification.get("evidence")
+        observed[evidence if isinstance(evidence, str) else "unknown"] += 1
+        receipt = verification.get("receipt_current")
+        # Legacy False combines unavailable, malformed and outdated receipts.
+        state = verification.get("receipt_state")
+        if not state:
+            state = "current" if receipt is True else "not_current" if receipt is False else "unknown"
+        receipts[state] += 1
+        if (final_call in ("unobserved", "compound", "unconfirmed", "unwitnessed", "unknown")
+                or evidence in (None, "review", "unknown", "unwitnessed")):
+            ambiguous += 1
+
+    if not final:
+        return None
+
+    def cells(counts):
+        return ", ".join(f"{key} {counts[key]}" for key in sorted(counts) if counts[key]) or "0"
+
+    return cells(final), cells(observed), cells(receipts), ambiguous
+
+
+def display_verifications(groups):
+    verification_rows = []
+    for model, runners in groups.items():
+        for runner, attempts in runners.items():
+            cells = verification_cells(attempts)
+            if cells is None:
+                continue
+            final, observed, receipts, ambiguous = cells
+            verification_rows.append(f"| {model} | {runner} | {final} | {observed} | {receipts} | {ambiguous} |")
+    if verification_rows:
+        print("\nVérifications instrumentées sur les essais retenus. Le reçu décrit l’état final des fichiers.\n")
+        print("| Modèle | Harnais ou variante | Dernier appel observé | Résultat d’observation | Actualité du reçu | Preuves ambiguës/inconnues |")
+        print("| --- | --- | --- | --- | --- | ---: |")
+        print(*verification_rows, sep="\n")
+
+
+def audit_verifications(path, rows):
+    """Report only instrumented trials, keeping archival arms separate."""
+    groups = defaultdict(lambda: defaultdict(dict))
+    for line, raw in enumerate(rows, 2):
+        if raw.get("type") != "trial":
+            continue
+        trial = raw.get("live", raw)
+        if trial.get("verdict") == "invalid" or not (trial.get("observations") or {}).get("verification"):
+            continue
+        labels = {key: raw[key] for key in ("experiment", "version", "arm", "phase") if key in raw}
+        variant = " · ".join(f"{key}={value}" if len(labels) > 1 else str(value)
+                             for key, value in labels.items())
+        groups[raw["model"]][variant or "live"][line] = trial
+    print(f"\nArchive {path.name} — observations historiques, sans requalification des prérequis.")
+    if groups:
+        display_verifications(groups)
+    else:
+        print("Aucune vérification instrumentée.")
+
+
 def display(models, responses, unconfirmed):
     for model in models:
         label = json.dumps(responses[model]) if model in responses else "inconnu"
@@ -130,6 +202,8 @@ def display(models, responses, unconfirmed):
             failures = Counter(row["failure"] for row in attempts.values() if row["failure"])
             detail = ", ".join(f"{key} {count}" for key, count in sorted(failures.items())) or "0"
             print(f"| {model} | {runner} | {success} | {checked} | {detail} |")
+
+    display_verifications(eligible)
 
     print("\n| Modèle | Harnais | Requêtes comptées | HTTP 2xx | Sans statut | Usage complet | Jetons d’entrée | Jetons de sortie |")
     print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
@@ -186,12 +260,17 @@ def main():
     binaries = {}
     responses = {}
     unconfirmed = Counter()
+    archives = 0
     for path in args.jsonl:
         with path.open(encoding="utf-8") as file:
             header = {}
             source = object()
-            for line in file:
-                row = json.loads(line)
+            rows = map(json.loads, file)
+            for row in rows:
+                if row.get("type") == "protocol" and "case" not in row:
+                    audit_verifications(path, rows)
+                    archives += 1
+                    break
                 if "case" not in row:
                     header = row
                     source = object()
@@ -230,7 +309,7 @@ def main():
         print(f"Essais ignorés ({reason}) : {count}")
     if models:
         display(models, responses, unconfirmed)
-    elif not skipped:
+    elif not skipped and not archives:
         parser.error("no attempts found")
 
 

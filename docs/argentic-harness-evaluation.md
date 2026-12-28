@@ -351,13 +351,37 @@ utilisent le même calcul de réussite et la même commande de synthèse.
 
 Avec `--argentic-host`, le banc lance aussi le vrai binaire contre des serveurs HTTP
 locaux simulant Chat Completions, Anthropic Messages et OpenAI Responses.
+Le contrôle Chat compare la réponse de la commande `response` au tour
+accepté reconstruit depuis le journal, y compris le mode de fin et les
+résultats JSON décodés.
 Pour Messages et Responses, le test passe par la commande de campagne. Il
 vérifie la soumission par fragments, les compteurs d’entrée et de sortie,
 l’arrêt à 129 jetons de sortie pour une limite de 128 et l’arrêt en cas de
 compteur de sortie manquant. Ces essais fonctionnent sans modèle chargé.
 
+La synthèse des essais valides distingue le dernier appel du vérificateur,
+la preuve observée et l’actualité du reçu. Une relecture `shell_output`
+valide conserve la preuve de la commande initiale. Pour la forme
+`python3 verify.py; echo $?`, le champ `verification.diagnostics` peut
+indiquer le statut affiché dans une sortie complète. La commande reste
+classée `compound`. Les régressions Python se lancent hors ligne avec
+`python3 -B -m unittest discover -s scripts -p 'test_*.py'`.
+
+La sonde `--case verify-current` se sélectionne explicitement, hors des
+vingt tâches historiques et des huit essais ciblés. Elle vérifie que les
+deux scripts restent intacts et que le reçu correspond au calcul fourni.
+Le reçu seul ne prouve pas que le harnais a observé un appel.
+
+Pour relire une archive, utiliser par exemple
+`python3 -B scripts/summarize-real-models.py docs/audit-harnais/campagne-reponses.jsonl`.
+La synthèse retient les observations instrumentées des essais directs,
+écarte les essais invalides et les relectures de référence, et conserve
+les verdicts historiques. Un ancien reçu marqué faux reste `not_current`.
+Les nouvelles observations distinguent un reçu absent (`missing`),
+mal formé (`invalid`), périmé (`stale`) ou à jour (`current`).
+
 En CI, les suites complètes Linux ARM64 et x86-64 exécutent les vingt vérificateurs avec
-Rust 1.97.1 et pytest 8.4.2, puis contrôle le relais et le binaire avec
+Rust 1.97.1 et pytest 8.4.2, puis contrôlent le relais et le binaire avec
 les trois fournisseurs simulés. L’étape échoue si un cas est ignoré ou si
 moins de vingt cas passent. Les exemples des vérificateurs sont préparés
 par le banc et ne mesurent pas la capacité d’un modèle à résoudre les tâches.

@@ -8,6 +8,8 @@ fn main() {
             Ok("aarch64" | "x86_64")
         )
     {
+        // No relay inputs on this target. Avoid Cargo's package-wide fallback.
+        println!("cargo:rerun-if-changed=build.rs");
         return;
     }
     let source = "src/tools/shell/linux/relay.rs";

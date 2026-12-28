@@ -675,42 +675,86 @@ class Gateway(BaseHTTPRequestHandler):
                 "input": usage.get("input_tokens", usage.get("prompt_tokens")),
                 "output": usage.get("output_tokens", usage.get("completion_tokens")),
             }
-        for choice in event.get("choices") or []:
+        # Match the native Chat decoder, including its default for omitted indices.
+        choice = next((item for item in event.get("choices") or []
+                       if isinstance(item, dict) and item.get("index", 0) == 0), None)
+        if choice is not None:
             if choice.get("finish_reason"):
                 turn["finish"] = choice["finish_reason"]
             delta = choice.get("delta") or {}
             if collect_text and (text := delta.get("content")):
                 turn["text"] = turn.get("text", "") + text
-            for call in delta.get("tool_calls") or []:
+            for position, call in enumerate(delta.get("tool_calls") or []):
                 function = call.get("function") or {}
+                index = call.get("index")
+                if index is None:
+                    unindexed_positions = turn.setdefault("_unindexed_tool_positions", {})
+                    current = unindexed_positions.get(position, position)
+                    call_id = call.get("id") or ""
+                    if call_id:
+                        existing = next((key for key, value in turn.get("tool_calls", {}).items()
+                                         if value.get("id") == call_id), None)
+                        if existing is not None:
+                            index = existing
+                        elif (turn.get("tool_calls", {}).get(current, {}).get("id")
+                              and turn["tool_calls"][current]["id"] != call_id):
+                            index = next((candidate for candidate in range(position, 128)
+                                          if candidate not in turn.get("tool_calls", {})), 128)
+                        else:
+                            index = current
+                        unindexed_positions[position] = index
+                    else:
+                        index = current
+                if type(index) is not int or not 0 <= index < 128:
+                    continue
                 entry = turn.setdefault("tool_calls", {}).setdefault(
-                    call.get("index", 0), {"id": "", "name": "", "arguments": ""},
+                    index, {"id": "", "name": "", "arguments": ""},
                 )
-                for key, value in (("id", call.get("id")), ("name", function.get("name")),
-                                   ("arguments", function.get("arguments"))):
-                    if value:
-                        entry[key] += value
+                # Mirror Chat Completions: keep the first ID and accept either
+                # incremental name fragments or a repeated accumulated prefix.
+                if not entry["id"] and call.get("id"):
+                    entry["id"] = call["id"]
+                if name := function.get("name"):
+                    entry["name"] += name.removeprefix(entry["name"])
+                if arguments := function.get("arguments"):
+                    entry["arguments"] += arguments
         kind = event.get("type")
         if kind in ("response.completed", "response.incomplete"):
             snapshot = response.get("output")
             for index, item in enumerate(snapshot if isinstance(snapshot, list) else []):
                 if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
-                    turn.setdefault("tool_calls", {})[index] = {
-                        "id": item.get("call_id"), "name": item.get("name"),
-                        "arguments": item.get("arguments", item.get("input", "")),
-                    }
+                    calls = turn.setdefault("tool_calls", {})
+                    entry = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                    entry["id"] = item.get("call_id") or entry["id"]
+                    entry["name"] = item.get("name") or entry["name"]
+                    arguments = item.get("arguments", item.get("input"))
+                    if arguments is not None:
+                        entry["arguments"] = arguments
         if kind in ("response.output_item.added", "response.output_item.done"):
             item = event.get("item", {})
             if item.get("type") in ("function_call", "custom_tool_call"):
                 index = event.get("output_index", 0)
-                turn.setdefault("tool_calls", {})[index] = {
-                    "id": item.get("call_id"), "name": item["name"],
-                    "arguments": item.get("arguments", item.get("input", "")),
-                }
-        elif kind in ("response.function_call_arguments.delta", "response.custom_tool_call_input.delta"):
-            calls = turn.get("tool_calls", {})
-            if (index := event.get("output_index", 0)) in calls:
-                calls[index]["arguments"] += event.get("delta", "")
+                entry = turn.setdefault("tool_calls", {}).setdefault(
+                    index, {"id": "", "name": "", "arguments": ""},
+                )
+                if item.get("call_id"):
+                    entry["id"] = item["call_id"]
+                if item.get("name"):
+                    entry["name"] = item["name"]
+                arguments = item.get("arguments", item.get("input"))
+                if arguments is not None and (kind == "response.output_item.done" or not entry["arguments"]):
+                    entry["arguments"] = arguments
+        elif kind in ("response.function_call_arguments.delta", "response.function_call_arguments.done",
+                      "response.custom_tool_call_input.delta"):
+            calls = turn.setdefault("tool_calls", {})
+            index = event.get("output_index", 0)
+            entry = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+            if kind == "response.function_call_arguments.done":
+                entry["arguments"] = event.get("arguments", entry["arguments"])
+            else:
+                entry["arguments"] += event.get("delta", "")
+        if turn.get("tool_calls"):
+            turn["tool_calls"] = dict(sorted(turn["tool_calls"].items()))
         if kind in ("response.failed", "error") or (
             turn.get("path") == CHAT and event.get("error") is not None
         ):
@@ -848,7 +892,7 @@ class RunError(Exception):
     pass
 
 
-def argentic(args, case, directory, repo, port, log, deadline, runner, repetition, stopped):
+def argentic(args, case, directory, repo, port, log, deadline, runner, repetition, stopped, *, differential=False):
     grants = {os.path.relpath(root, repo): "read" for root, _ in input_mounts(case, repo)}
     permissions = {"preset": "workspace", "directories": grants} if grants else "workspace"
     agent = {"harness": "argentic", "model": {"name": f"local/{args.model}"},
@@ -927,6 +971,13 @@ def argentic(args, case, directory, repo, port, log, deadline, runner, repetitio
                              "entry": {"deliveryId": "entry", "messageJson": "{}"}})["result"]
             identity = start["receipt"]["identity"]["systemStartId"]
             state = poll_run(data / "engine.sqlite", deadline, stopped)
+            if differential and state["verdict"] == "succeeded":
+                from real_model_observations import controller_events
+                activation, = state["activations"]
+                public = receive({"op": "response", "systemStartId": identity,
+                                  "activationId": activation["id"]})["result"]["response"]
+                check_public_response(public, activation["result"]["outputJson"],
+                                      controller_events(data / "engine.sqlite"))
             try:
                 receive({"op": "quit", "approved": [identity]})
             except (TimeoutError, RunError, BrokenPipeError):
@@ -1205,7 +1256,22 @@ def input_error(args, case, runner, directory, repo):
     return state if state in ("missing_input", "changed_input") else "unconfirmed_input"
 
 
-def observe_run(args, case, runner, repetition, api_key):
+def check_public_response(public, output, events):
+    """Compare the public accepted turn with the independently reconstructed delivery."""
+    from real_model_observations import delivery, strict_json
+
+    output = strict_json(output)
+    details, final, _, _ = delivery(events, output, True)
+    finished_by = "submit" if details["finished_by"] == "submit" else "turnEnded"
+    if (public is None or public["finishedBy"] != finished_by
+            or public["text"] != (final or None)
+            or not isinstance(public.get("results"), dict)
+            or not all(isinstance(raw, str) for raw in public["results"].values())
+            or {key: strict_json(raw) for key, raw in public["results"].items()} != output["results"]):
+        raise ValueError("Host response disagrees with the accepted turn")
+
+
+def observe_run(args, case, runner, repetition, api_key, *, differential=False):
     from real_model_observations import ToolObservations, observations
     from real_model_usage import request_metrics, request_usage
 
@@ -1241,7 +1307,8 @@ def observe_run(args, case, runner, repetition, api_key):
                     status, result = codex(args, case, directory, repo, log, deadline, gateway.stopped)
                 else:
                     status, result = argentic(args, case, directory, repo, gateway.server_port,
-                                              log, deadline, runner, repetition, gateway.stopped)
+                                              log, deadline, runner, repetition, gateway.stopped,
+                                              differential=differential)
             except (TimeoutError, subprocess.TimeoutExpired):
                 error = "timeout"
             except (RunError, OSError, ValueError, KeyError) as failure:
@@ -1249,6 +1316,8 @@ def observe_run(args, case, runner, repetition, api_key):
                 result = {"error": str(failure)}
         with gateway.turn_lock:
             turns, relay_failure = gateway.turns, gateway.failure
+            for turn in turns:
+                turn.pop("_unindexed_tool_positions", None)
             observed = gateway.agent_tests.copy() if gateway.agent_tests is not None else None
         elapsed = round(time.monotonic() - start, 3)
         # A valid initial view cannot excuse a later change to a read-only
@@ -1676,6 +1745,53 @@ def check_accepted_answer():
     assert score(delivered=output | {"results": {}}) == (None, [])
     assert score(external=True) == score(complete=False) == (None, [])
 
+    public = {"finishedBy": "submit", "text": "x\ny", "results": {"report": json.dumps("wrong")}}
+    check_public_response(public, json.dumps(output), events)
+    for original, changed in (("1", "true"), ("1.00000000000000001", "1.0")):
+        results = '{"value":' + original + '}'
+        numeric = {"text": "", "resultsJson": results}
+        journal = [
+            ({"kind": "submit", "callId": "turn-1-0"}, {"kind": "accepted", "output": numeric}),
+            ({"kind": "physicalEnded"}, {"kind": "finished", "outcome": "success", "output": numeric}),
+        ]
+        raw = '{"text":"","results":' + results + '}'
+        response = {"finishedBy": "submit", "text": None, "results": {"value": original}}
+        check_public_response(response, raw, journal)
+        for invalid in (changed, json.loads(original)):
+            try:
+                check_public_response(response | {"results": {"value": invalid}}, raw, journal)
+            except ValueError:
+                continue
+            raise AssertionError("accepted a changed JSON format, type or numeric value")
+    # The ordinary observation path uses the same strict decoder as the public
+    # response check. A mismatched receipt stays unknown, while an exact token
+    # match remains a positive answer check.
+    for original, changed in (("1", "true"), ("1.00000000000000001", "1.0")):
+        numeric_case = replace(case, submission="report", exact_answer=None, check_answer=True)
+        numeric_output = '{"text":"","results":{"report":"answer","value":' + original + '}}'
+        numeric_receipt = {"text": "", "resultsJson": '{"report":"answer","value":' + original + '}'}
+        numeric_events = [
+            ({"kind": "visibleText", "messageId": "turn-1", "textParts": [""]}, {"kind": "waiting"}),
+            ({"kind": "submit", "callId": "turn-1-0"}, {"kind": "accepted", "output": numeric_receipt}),
+            ({"kind": "physicalEnded"}, {"kind": "finished", "outcome": "success", "output": numeric_receipt}),
+        ]
+        assert score(numeric_case, journal=numeric_events, delivered=numeric_output)[0] is True
+        mismatch = numeric_output.replace('"value":' + original, '"value":' + changed)
+        assert score(numeric_case, journal=numeric_events, delivered=mismatch)[0] is None
+    for mismatch in (None, public | {"text": output["text"]}, public | {"results": {}},
+                     public | {"finishedBy": "turnEnded"}):
+        try:
+            check_public_response(mismatch, output, events)
+        except ValueError:
+            continue
+        raise AssertionError("accepted a public response that differs from journal delivery")
+    silent = {"text": "", "resultsJson": "{}"}
+    check_public_response({"finishedBy": "turnEnded", "text": None, "results": {}},
+                          {"text": "", "results": {}}, [
+        ({"kind": "turnEnded", "turnId": "turn-1"}, {"kind": "accepted", "output": silent}),
+        ({"kind": "physicalEnded"}, {"kind": "finished", "outcome": "success", "output": silent}),
+    ])
+
 
 def check_bench():
     """Exercise late SQLite publication, reconnects and the gateway with no model."""
@@ -2009,7 +2125,7 @@ def check_shell_inputs(args):
     """Keep environment errors out of both success and failure counts."""
     from dataclasses import replace
     from unittest.mock import Mock, patch
-    from real_model_cases import Case
+    from real_model_cases import Case, VERIFICATION_PROBE
 
     required = ("values/base", "values/local rate")
     case = Case("input-control", "Check the sum.", {"values/base": "2\n", "values/local rate": "3\n"},
@@ -2033,6 +2149,20 @@ def check_shell_inputs(args):
             assert len(server.requests) == row["turns"] == (2 if command else 1)
             return row
 
+        server.requests, server.probe = [], "python3 verify.py"
+        command = [sys.executable, "-B", str(SCRIPT), "--argentic-host", str(args.argentic_hosts["argentic"]),
+                   "--model", "bench-fixture", "--case", VERIFICATION_PROBE.name, "--repeat", "1",
+                   "--metrics-only", "--port", str(server.server_port), "--timeout", "30"]
+        output = subprocess.check_output(command, env=ENV, text=True, timeout=90)
+        _, row = map(json.loads, output.splitlines())
+        proof = row["observations"]["verification"]
+        assert row["success"] and proof["evidence"] == "passed" and proof["receipt_state"] == "current"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "verification.jsonl"
+            path.write_text(output)
+            report = subprocess.check_output([sys.executable, "-B", SCRIPT.with_name("summarize-real-models.py"),
+                                              path], text=True, timeout=30)
+            assert "| passed 1 | passed 1 | current 1 | 0 |" in report
         row = play(case, solve)
         assert row["verdict"] == "passed" and row["success"]
         row = play(case)
@@ -2132,7 +2262,7 @@ def check_host(args):
         server.probe = None
         server.requests = []
         args.port = server.server_port
-        row = observe_run(args, case, "argentic", 1, None)
+        row = observe_run(args, case, "argentic", 1, None, differential=True)
     if not row["success"]:
         raise SystemExit(f"Argentic fake-provider smoke failed: {json.dumps(row)}")
     assert len(server.requests) == 1
@@ -2292,7 +2422,7 @@ def main():
     stamps = {path: input_stamp(path.lstat())
               for path in (SCRIPT, CASE_SOURCE, USAGE_SOURCE, OBSERVATION_SOURCE,
                            SCRIPT.with_name("real_model_chat_bridge.py"))}
-    from real_model_cases import CASES, harness_probes
+    from real_model_cases import CASES, VERIFICATION_PROBE, harness_probes
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", help="exact model ID reported by the local server")
@@ -2322,7 +2452,7 @@ def main():
     parser.add_argument("--seed", type=int, help="base Chat Completions seed before adding the repetition number")
     parser.add_argument("--runner", action="append", choices=("argentic", "argentic-fixed", "codex"))
     probes = list(harness_probes())
-    parser.add_argument("--case", action="append", choices=[case.name for case in (*CASES, *probes)],
+    parser.add_argument("--case", action="append", choices=[case.name for case in (*CASES, *probes, VERIFICATION_PROBE)],
                         help="select a task from the active suite (repeatable)")
     parser.add_argument("--harness-probes", action="store_true",
                         help="run Argentic submission, grep pagination and patch probes instead of the usual tasks")
@@ -2333,6 +2463,8 @@ def main():
     parser.add_argument("--allow-missing-tools", action="store_true",
                         help="allow a partial --check-fixtures run when some tools are missing")
     args = parser.parse_args()
+    if args.check_fixtures and not __debug__:
+        parser.error("--check-fixtures requires Python assertions; disable -O and PYTHONOPTIMIZE")
     if args.metrics_only and args.check_fixtures:
         parser.error("--metrics-only applies to model campaigns, not --check-fixtures")
     if args.allow_missing_tools and not args.check_fixtures:
@@ -2364,6 +2496,8 @@ def main():
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     suite = probes if args.harness_probes else CASES
+    if args.case and VERIFICATION_PROBE.name in args.case and not args.harness_probes:
+        suite = (*CASES, VERIFICATION_PROBE)
     if args.case and set(args.case) - {case.name for case in suite}:
         parser.error("--case must be one of: " + ", ".join(case.name for case in suite))
     cases = [case for case in suite if args.case is None or case.name in args.case]

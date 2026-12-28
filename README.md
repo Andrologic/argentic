@@ -123,7 +123,62 @@ Pour lancer un agent avec un modèle local ou hébergé, suivez le guide du harn
 
 ## Contribuer
 
-Chaque crate a son propre manifeste et son propre fichier de verrouillage. Lancez les tests et Clippy sur les crates modifiées avant d’ouvrir une pull request.
+Chaque crate a son propre manifeste et son propre fichier de verrouillage.
+
+### Développement local sous Linux et macOS
+
+Depuis la racine du dépôt, utilisez Python 3 et Git pour limiter la charge pendant vos modifications.
+
+```sh
+python3 scripts/cargo-local.py runtime check --lib
+python3 scripts/cargo-local.py runtime test --lib sqlite::tests::
+python3 scripts/cargo-local.py harness test --test tools_policy_config
+python3 scripts/cargo-local.py core test --test calculation
+```
+
+Pour vérifier une modification de bibliothèque sans produire le binaire de
+tests, commencez par `check --lib`. Un filtre comme `sqlite::tests::` réduit le
+nombre de tests exécutés, mais Cargo doit toujours préparer le binaire de
+tests de toute la bibliothèque. Pour un test d’intégration, `--test <nom>`
+sélectionne uniquement la cible concernée.
+
+Le script accepte `core`, `harness` ou `runtime`, puis `check`, `clippy`, `build` ou `test`.
+Il ajoute `--locked` et transmet les arguments suivants à Cargo. Pour chaque
+commande, il fixe `CARGO_TARGET_DIR` et `CARGO_BUILD_BUILD_DIR` au répertoire
+`target/` de la copie de travail. Les trois crates peuvent ainsi réutiliser les
+dépendances compatibles sans partager l’exécutable de l’hôte entre worktrees.
+Le script refuse `--target-dir` et maintient ce répertoire même si une option
+`--config` redéfinit `build.build-dir`. Les arguments après `--` restent
+inchangés. Pour choisir une autre cible, utilisez directement Cargo.
+
+Les commandes du script s’exécutent l’une après l’autre entre les worktrees
+du même dépôt Git, jusqu’à la fin des tests. En cas d’interruption (`Ctrl+C`,
+`SIGTERM` ou `SIGHUP`), le script transmet le signal au groupe de processus
+de Cargo et attend la fin de Cargo avant de libérer le verrou. Les commandes
+Cargo directes et celles de l’éditeur restent indépendantes.
+
+Par défaut, le script limite Cargo à deux tâches de compilation et libtest à un
+test à la fois. Chaque test peut encore créer ses propres threads et processus.
+Sur une machine partagée ou un Mac de 16 Gio sous pression mémoire, commencez
+avec `CARGO_BUILD_JOBS=1`. Ajustez séparément `RUST_TEST_THREADS` si nécessaire.
+
+Le script désactive par défaut les informations de débogage du profil `dev`
+et conserve les assertions de débogage. Gardez les mêmes profils, options de
+compilation et fonctionnalités entre deux commandes pour favoriser le réemploi.
+Changer `CARGO_PROFILE_DEV_DEBUG` peut déclencher une recompilation.
+
+```sh
+CARGO_BUILD_JOBS=1 python3 scripts/cargo-local.py runtime check --lib
+CARGO_PROFILE_DEV_DEBUG=line-tables-only python3 scripts/cargo-local.py core test --lib
+```
+
+### Avant une pull request
+
+Lancez les tests et Clippy sur les crates modifiées. Les exemples ci-dessous
+utilisent directement Cargo. Pour reproduire la [CI](.github/workflows/ci.yml),
+reprenez aussi les profils, les fonctionnalités et les contrôles du workflow.
+Vous pouvez isoler ces compilations en faisant pointer `CARGO_TARGET_DIR` et
+`CARGO_BUILD_BUILD_DIR` vers `$PWD/target/validation` le temps de la commande.
 
 ```sh
 manifest=crates/argentic-runtime/Cargo.toml

@@ -2,6 +2,7 @@
 //! A response is only data; the native flow owner authenticates and commits it.
 use crate::persistence::{failure, validate_json, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "dev-support"))]
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::collections::{BTreeMap, VecDeque};
@@ -15,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_JOBS: usize = 64;
 const MAX_BYTES: usize = 8_000_000;
 
+#[cfg(any(test, feature = "dev-support"))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostRouteJob030 {
@@ -189,13 +191,19 @@ impl RouteBroker030 {
                 "Native calculation could not produce a result",
             ));
         }
-        let job = HostRouteJob030 {
-            ticket: uuid::Uuid::new_v4().to_string(),
-            generation: generation.into(),
-            input_digest: format!("sha256:{:x}", Sha256::digest(input_json.as_bytes())),
-            input_json,
+        #[cfg(any(test, feature = "dev-support"))]
+        let (input_json, raw_job) = {
+            let job = HostRouteJob030 {
+                ticket: uuid::Uuid::new_v4().to_string(),
+                generation: generation.into(),
+                input_digest: format!("sha256:{:x}", Sha256::digest(input_json.as_bytes())),
+                input_json,
+            };
+            let raw_job = serde_json::to_string(&job)?;
+            (job.input_json, raw_job)
         };
-        let raw_job = serde_json::to_string(&job)?;
+        #[cfg(not(any(test, feature = "dev-support")))]
+        let raw_job = String::new();
         let raw = self
             .native
             .run(
@@ -208,7 +216,7 @@ impl RouteBroker030 {
                 cancel,
                 raw_job,
                 move || {
-                    compute(&job.input_json).map_err(|_| {
+                    compute(&input_json).map_err(|_| {
                         failure(
                             "RUNTIME_UNAVAILABLE",
                             "route",

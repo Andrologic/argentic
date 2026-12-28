@@ -1533,12 +1533,6 @@ async fn agsdl030_conformance_human_timeout() {
     f.pool.close().await;
 }
 
-// Select by capability, never by scenario name or expected output. The fallback
-// uses the existing scripted driver and the production drain_effects030 pass.
-fn scripted_reason(_f: &Fixture, _scenario: &scenarios::PinnedScenario030) -> Option<&'static str> {
-    None
-}
-
 fn product_gap(f: &Fixture) -> Option<String> {
     // The official scenarios deliberately use the fictional example harness.
     // Substitute only its name for this reporting check, never for execution.
@@ -1978,7 +1972,7 @@ async fn run_all_37(compare_ts: bool, memory: bool) {
         })
         .collect();
     assert_eq!(upstream_hashes.len(), pinned.len());
-    let (mut native, mut scripted, mut failures) = (0, 0, Vec::new());
+    let (mut native, mut outside_slice, mut failures) = (0, 0, Vec::new());
     let mut capture_manifest = Vec::new();
     let mut route_capture_manifest = Vec::new();
     for (name, raw) in scenarios::SCENARIOS {
@@ -2013,24 +2007,10 @@ async fn run_all_37(compare_ts: bool, memory: bool) {
         )
         .unwrap();
         assert_eq!(scenario.name, *name);
-        let reason = scripted_reason(&f, &scenario);
         let gap = product_gap(&f);
         let (wake, receiver) = watch::channel(0);
         let run = async {
-            let view = if reason.is_some() {
-                crate::engine::fixtures::example::drive_scenario030(
-                    &f.host,
-                    &f.pool,
-                    &f.config.clone(),
-                    &crate::tasks::StreamTasks::default(),
-                    &f.owner,
-                    scenario,
-                    &CancellationToken::new(),
-                )
-                .await?
-            } else {
-                native_timeline(&f, scenario, wake, receiver).await?
-            };
+            let view = native_timeline(&f, scenario, wake, receiver).await?;
             let observed = projection::project(&f, &view).await;
             let mut expected: Value = serde_json::from_str(fields["expect"].get()).unwrap();
             if let Some(directory) = std::env::var_os("ARGENTIC_PROJECTION_DIR") {
@@ -2124,24 +2104,18 @@ async fn run_all_37(compare_ts: bool, memory: bool) {
             capture_manifest.push(work_capture::replay(&f, bun.as_mut(), name).await);
             route_capture_manifest.push(route_data_capture::replay(&f, bun.as_mut(), name).await);
         }
-        match error {
-            None if reason.is_none() && gap.is_none() => {
+        match (error, gap) {
+            (None, None) => {
                 native += 1;
                 eprintln!("CONFORMANCE {name}: PASS native supervisor");
             }
-            None => {
-                scripted += 1;
+            (None, Some(reason)) => {
+                outside_slice += 1;
                 eprintln!(
-                    "CONFORMANCE {name}: PASS scripted coverage; path={}; reason={}",
-                    if reason.is_some() {
-                        "scripted driver + production dispatch"
-                    } else {
-                        "production supervisor, outside product slice"
-                    },
-                    reason.map(str::to_owned).or(gap).unwrap()
+                    "CONFORMANCE {name}: PASS native supervisor outside product slice; reason={reason}"
                 );
             }
-            Some(error) => {
+            (Some(error), _) => {
                 eprintln!("CONFORMANCE {name}: FAIL {error}");
                 failures.push(format!("{name}: {error}"));
             }
@@ -2152,13 +2126,13 @@ async fn run_all_37(compare_ts: bool, memory: bool) {
         bun.close().await;
     }
     eprintln!(
-        "CONFORMANCE TOTAL: N={native} M={scripted} K={} storage={}",
+        "CONFORMANCE TOTAL: N={native} M={outside_slice} K={} storage={}",
         failures.len(),
         if memory { "memory" } else { "file" }
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(
-        (native, scripted),
+        (native, outside_slice),
         (34, 3),
         "Remote MCP qualifies the published call-answer-timeout scenario"
     );
@@ -2167,9 +2141,8 @@ async fn run_all_37(compare_ts: bool, memory: bool) {
         37,
         "Every scenario needs a capture manifest, including zero-work cases"
     );
-    route_data_capture::finish(&route_capture_manifest, native, scripted, compare_ts);
-    let manifest =
-        json!({"scenarios": capture_manifest, "N": native, "M": scripted, "K": failures.len()});
+    route_data_capture::finish(&route_capture_manifest, native, outside_slice, compare_ts);
+    let manifest = json!({"scenarios": capture_manifest, "N": native, "M": outside_slice, "K": failures.len()});
     eprintln!("ARGENTIC_WORK_CAPTURE_MANIFEST {manifest}");
     if let Some(directory) = std::env::var_os("ARGENTIC_WORK_CAPTURE_DIR") {
         std::fs::write(

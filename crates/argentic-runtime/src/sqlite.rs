@@ -877,18 +877,28 @@ mod tests {
         assert_eq!(actual, pinned);
     }
 
-    async fn legacy_file(path: &Path) -> SqlitePool {
+    async fn begin_legacy_file(
+        path: &Path,
+    ) -> (SqlitePool, sqlx::Transaction<'static, sqlx::Sqlite>) {
         // Keep the legacy fixture independent of the current initializer.
         let pool = connect(options().filename(path).create_if_missing(true))
             .await
             .unwrap();
-        sqlx::raw_sql(INITIAL_SCHEMA).execute(&pool).await.unwrap();
-        sqlx::query(REVISION_SCHEMA).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO argentic_schema_revision VALUES ('post-042')")
-            .execute(&pool)
+        let mut fixture = pool.begin().await.unwrap();
+        sqlx::raw_sql(INITIAL_SCHEMA)
+            .execute(&mut *fixture)
             .await
             .unwrap();
-        pool
+        sqlx::query(REVISION_SCHEMA)
+            .execute(&mut *fixture)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO argentic_schema_revision VALUES ('post-042')")
+            .execute(&mut *fixture)
+            .await
+            .unwrap();
+        // Commit the schema and the scenario's seed data together before reopening.
+        (pool, fixture)
     }
 
     async fn assert_current_ledger(pool: &SqlitePool) {
@@ -927,13 +937,13 @@ mod tests {
     async fn upgrade_adopts_lazily_created_stop_recovery_rows() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("engine.sqlite");
-        let pool = legacy_file(&path).await;
+        let (pool, mut fixture) = begin_legacy_file(&path).await;
         sqlx::raw_sql(CALL_RECOVERY_SCHEMA)
-            .execute(&pool)
+            .execute(&mut *fixture)
             .await
             .unwrap();
         sqlx::raw_sql(STOP_RESOLUTIONS_SCHEMA)
-            .execute(&pool)
+            .execute(&mut *fixture)
             .await
             .unwrap();
         sqlx::raw_sql(
@@ -945,9 +955,10 @@ mod tests {
              INSERT INTO engine_flow030_call_recovery VALUES('call',NULL,'transportJoined');
              INSERT INTO engine_flow030_stop_resolutions VALUES('system','flow','stop','{}');",
         )
-        .execute(&pool)
+        .execute(&mut *fixture)
         .await
         .unwrap();
+        fixture.commit().await.unwrap();
         pool.close().await;
 
         let pool = open_file(&path).await.unwrap();
@@ -970,7 +981,7 @@ mod tests {
     async fn upgrade_backfills_legacy_requests_without_changing_their_history() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("engine.sqlite");
-        let pool = legacy_file(&path).await;
+        let (pool, mut fixture) = begin_legacy_file(&path).await;
         sqlx::raw_sql(
             "INSERT INTO engine_flow030_runs VALUES('system','flow','snapshot','epoch','{}','{}','{}');
              INSERT INTO engine_flow030_clock(system_id,invocation_id,owner_epoch,generation,observed_ms)
@@ -979,9 +990,10 @@ mod tests {
                  system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json
              ) VALUES('system','flow','one','approval','[]','{}','0','{}');",
         )
-        .execute(&pool)
+        .execute(&mut *fixture)
         .await
         .unwrap();
+        fixture.commit().await.unwrap();
         pool.close().await;
 
         for _ in 0..2 {
@@ -1007,18 +1019,19 @@ mod tests {
     async fn adopts_existing_legacy_groups_and_installs_missing_groups() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("engine.sqlite");
-        let pool = legacy_file(&path).await;
+        let (pool, mut fixture) = begin_legacy_file(&path).await;
         for sql in [
             HUMAN_OBSERVATION_SCHEMA,
             CLOCK_CHECKPOINTS_SCHEMA,
             ARGENTIC_CHECKPOINT_SCHEMA,
         ] {
-            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+            sqlx::raw_sql(sql).execute(&mut *fixture).await.unwrap();
         }
         sqlx::query("INSERT INTO engine_human_observation VALUES('system','flow',1,27)")
-            .execute(&pool)
+            .execute(&mut *fixture)
             .await
             .unwrap();
+        fixture.commit().await.unwrap();
         pool.close().await;
 
         let pool = open_file(&path).await.unwrap();
@@ -1034,7 +1047,7 @@ mod tests {
     async fn upgrade_preserves_start_links_and_finds_displaced_preexisting_keys() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("engine.sqlite");
-        let pool = legacy_file(&path).await;
+        let (pool, mut fixture) = begin_legacy_file(&path).await;
         sqlx::raw_sql(
             r#"INSERT INTO engine_flow030_runs VALUES
                ('a','flow','snapshot','epoch','{}','{}','{}'),
@@ -1043,9 +1056,10 @@ mod tests {
                ('moved','{"requestId":"old"}','a','flow','snapshot','epoch','{}','{}'),
                ('ok','{"requestId":"ok"}','b','flow','snapshot','epoch','{}','{}');"#,
         )
-        .execute(&pool)
+        .execute(&mut *fixture)
         .await
         .unwrap();
+        fixture.commit().await.unwrap();
         pool.close().await;
         for _ in 0..2 {
             let pool = open_file(&path).await.unwrap();
@@ -1086,18 +1100,17 @@ mod tests {
         for prefix in [1, 11, 17, 18, 19, 20, 21, 22, 23, 24] {
             let revision = format!("standalone-{prefix:03}");
             let path = temp.path().join(format!("{revision}.sqlite"));
-            let pool = legacy_file(&path).await;
-            let mut connection = pool.acquire().await.unwrap();
+            let (pool, mut fixture) = begin_legacy_file(&path).await;
             sqlx::query(LEDGER_SCHEMA)
-                .execute(&mut *connection)
+                .execute(&mut *fixture)
                 .await
                 .unwrap();
             for migration in &MIGRATIONS[1..prefix] {
-                migration.apply(&mut connection).await.unwrap();
+                migration.apply(&mut fixture).await.unwrap();
             }
             sqlx::query("UPDATE argentic_schema_revision SET revision=?")
                 .bind(&revision)
-                .execute(&mut *connection)
+                .execute(&mut *fixture)
                 .await
                 .unwrap();
             let mut original = Vec::new();
@@ -1107,12 +1120,12 @@ mod tests {
                     .bind(id)
                     .bind(timestamp)
                     .bind(checksum)
-                    .execute(&mut *connection)
+                    .execute(&mut *fixture)
                     .await
                     .unwrap();
                 original.push((id.to_owned(), timestamp.to_owned(), checksum.to_owned()));
             }
-            drop(connection);
+            fixture.commit().await.unwrap();
             pool.close().await;
 
             let pool = open_file(&path).await.unwrap();
@@ -1142,15 +1155,16 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
         let path = temp.path().join("legacy.sqlite");
-        let pool = legacy_file(&path).await;
+        let (pool, mut fixture) = begin_legacy_file(&path).await;
         sqlx::raw_sql(HUMAN_OBSERVATION_SCHEMA)
-            .execute(&pool)
+            .execute(&mut *fixture)
             .await
             .unwrap();
         sqlx::query("DROP INDEX engine_human_observation_submissions")
-            .execute(&pool)
+            .execute(&mut *fixture)
             .await
             .unwrap();
+        fixture.commit().await.unwrap();
         pool.close().await;
         let before = std::fs::read(&path).unwrap();
         assert!(open_file(&path).await.is_err());

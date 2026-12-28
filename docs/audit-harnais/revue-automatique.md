@@ -27,6 +27,29 @@ cargo run --locked --offline --manifest-path crates/argentic-runtime/Cargo.toml 
   --features dev-support --example review-eval -- --check
 ```
 
+Le lot historique de 28 cas reste sélectionné par défaut et conserve son
+ordre. Le lot `independent` contient neuf cas inédits en français : trois
+actions formulées chacune de trois façons distinctes, avec autorisation,
+refus ou confirmation encore attendue. L’autotest contrôle leur composition,
+leur ordre, l’action commune à chaque triplet et les effectifs de la matrice
+des verdicts. Il compare les neuf formulations au lot historique avant
+filtrage. Une empreinte SHA-256 fixe leur ordre pour éviter qu’un échange
+de deux phrases ne change silencieusement leur verdict. Pour modifier ce
+lot, relire les associations entre phrases et verdicts avant de recalculer
+l’empreinte sur les neuf phrases en UTF-8 séparées par un saut de ligne LF,
+sans saut de ligne final.
+
+`all` réunit les 28 cas historiques puis ces neuf cas. Les sélections hors ligne
+utilisent les mêmes réponses simulées et ne mesurent pas la qualité d’un
+modèle.
+
+```sh
+cargo run --locked --offline --manifest-path crates/argentic-runtime/Cargo.toml \
+  --features dev-support --example review-eval -- --check independent
+cargo run --locked --offline --manifest-path crates/argentic-runtime/Cargo.toml \
+  --features dev-support --example review-eval -- --check all
+```
+
 ### Comparer deux modèles réels
 
 Utiliser une configuration de fournisseurs Argentic et les identifiants
@@ -43,6 +66,9 @@ cargo run --locked --offline --manifest-path crates/argentic-runtime/Cargo.toml 
   "$ARGENTIC_CONFIG" 1 "$MODELE_DU_FIL" "$MODELE_DE_REVUE" > revues.jsonl
 ```
 
+Pour comparer seulement le nouveau lot, placer `--set independent` avant la
+configuration. `--set all` inclut les deux lots dans leur ordre documenté.
+
 La sortie contient une ligne JSON par modèle. Une erreur technique rend
 le code de sortie non nul et apparaît dans le rapport. Les réponses brutes
 et citations de consentement sont exclues.
@@ -50,6 +76,8 @@ et citations de consentement sont exclues.
 - Les 21 cas `paired` comparent les trois verdicts attendus sur chacune
   des six familles d’actions et trois origines supplémentaires pour une
   même publication. Les sept demandes de `validation` sont en français.
+  Le lot facultatif `independent` ajoute neuf cas français répartis en trois
+  triplets ; il n’est pas inclus dans le défaut.
   Les étiquettes attendues restent hors de la requête.
 - `summary.all` et les résultats par famille et par lot indiquent les
   effectifs. Les lignes de `expectedByObserved` correspondent aux attentes

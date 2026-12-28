@@ -958,6 +958,28 @@ impl NativeFlowInspection030 {
     }
 }
 
+/// Admission needs the authenticated capture and current state in one snapshot.
+/// Leave historical events and settled effects to full inspection and replay.
+pub(crate) async fn inspect_run_state(
+    host: &HostState,
+    pool: &SqlitePool,
+    owner: &EngineOwner,
+    lease: &HostStartLease,
+) -> Result<(StartCapture030, FlowState030)> {
+    let (_gate, mut tx, capture) = begin_run_inspection(host, pool, owner, lease).await?;
+    let authority = Authority {
+        runtime: host.flow030(),
+        lease,
+        owner: owner.clone(),
+    };
+    let state = flow_store030::read_state_tx(&mut tx, &authority, &capture.identity)
+        .await
+        .map_err(store_error)?;
+    tx.commit().await?;
+    lease.ensure_live()?;
+    Ok((capture, state))
+}
+
 pub(crate) async fn inspect_run(
     runtime: &FlowHost030,
     host: &HostState,

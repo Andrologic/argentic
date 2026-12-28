@@ -29,41 +29,6 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) const ARGENTIC_STOP_CLEANUP_UNCERTAIN: &str = "ARGENTIC_STOP_CLEANUP_UNCERTAIN";
 
-/// Hooks for script mailboxes and optional host executors. The production
-/// dispatcher retains ordering, route dispatch and final notifications.
-pub(crate) trait EffectDriver030: Send {
-    fn before_pass(&mut self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn unpark_pending(&self) -> bool {
-        false
-    }
-    fn owns_effect(&self, _id: &str) -> bool {
-        false
-    }
-    fn prepare_capacity(
-        &mut self,
-        _inspection: &NativeDispatchInspection030,
-        _pending: &[FlowEffect030],
-    ) -> Result<flow::DispatchCapacity030> {
-        Ok(Default::default())
-    }
-    fn withdraw(&self) {}
-    fn start_agent(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>>;
-    fn start_host(
-        &mut self,
-        inspection: NativeDispatchInspection030,
-        effect: FlowEffect030,
-    ) -> BoxFuture<'_, Result<()>>;
-    fn steer(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>>;
-    fn stop(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>>;
-    fn source_owner<'a>(
-        &'a self,
-        reference: &PrepareRef030,
-        producer: &Producer030,
-    ) -> SourceOwnership030<'a>;
-}
-
 fn pending_effects030(
     inspection: &NativeDispatchInspection030,
     owns: impl Fn(&str) -> bool,
@@ -109,17 +74,17 @@ fn pending_effects030(
     Ok(pending)
 }
 
-pub(crate) struct DispatchBatch030 {
-    pub(crate) view: DispatchView030,
+struct DispatchBatch030 {
+    view: DispatchView030,
     exhausted: bool,
 }
 
-pub(crate) async fn drain_effects030(
+async fn drain_effects030(
     host: &HostState,
     pool: &SqlitePool,
     tasks: &StreamTasks,
     owner: &EngineOwner,
-    driver: &mut dyn EffectDriver030,
+    driver: &mut NativeDriver030<'_>,
     cancel: &CancellationToken,
 ) -> Result<Option<DispatchBatch030>> {
     // Yield after a bounded batch; the supervisor immediately runs another
@@ -347,7 +312,7 @@ struct NativeDriver030<'a> {
     steering: FuturesUnordered<BoxFuture<'a, (String, Result<bool>)>>,
     in_flight: BTreeSet<String>,
 }
-impl EffectDriver030 for NativeDriver030<'_> {
+impl NativeDriver030<'_> {
     fn before_pass(&mut self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let view =
@@ -1270,7 +1235,7 @@ mod agent;
 mod registry;
 
 #[cfg(test)]
-pub(crate) use agent::{emit_work_event030, finish_agent_work030};
+pub(crate) use agent::emit_work_event030;
 pub(crate) use agent::{
     native_event_emitter030, native_steer_port030, start_agent_work030, EventEmitter030,
     SteerDeliveryPort030,

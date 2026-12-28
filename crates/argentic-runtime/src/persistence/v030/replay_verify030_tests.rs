@@ -21,19 +21,21 @@ async fn fixture() -> (tempfile::TempDir, PathBuf, FlowEvent030) {
 async fn fixture_with_plan(plan: FlowPlan030) -> (tempfile::TempDir, PathBuf, FlowEvent030) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("journal.sqlite");
-    let mut db = SqliteConnection::connect_with(
+    let mut connection = SqliteConnection::connect_with(
         &SqliteConnectOptions::new()
             .filename(&path)
             .create_if_missing(true),
     )
     .await
     .unwrap();
+    // Sync the schema, initial event and effects once per independent journal.
+    let mut fixture = connection.begin().await.unwrap();
     sqlx::raw_sql("CREATE TABLE engine_systems(system_id TEXT PRIMARY KEY,request_id TEXT);")
-        .execute(&mut db)
+        .execute(&mut *fixture)
         .await
         .unwrap();
     sqlx::raw_sql(crate::sqlite::INITIAL_SCHEMA)
-        .execute(&mut db)
+        .execute(&mut *fixture)
         .await
         .unwrap();
     let identity = FlowIdentity030 {
@@ -57,28 +59,29 @@ async fn fixture_with_plan(plan: FlowPlan030) -> (tempfile::TempDir, PathBuf, Fl
     .bind(json!(plan.source).to_string())
     .bind(json!(plan).to_string())
     .bind(json!(transition.state).to_string())
-    .execute(&mut db)
+    .execute(&mut *fixture)
     .await
     .unwrap();
     sqlx::query("INSERT INTO engine_start030_requests VALUES('request',?,'system','invocation','snapshot','capture',?,?)")
         .bind(json!({"source":plan.source,"entry":{"deliveryId":"delivery","messageJson":"{}"}}).to_string())
         .bind(json!({"identity":identity,"source":plan.source,"compiledPlanJson":json!(plan).to_string()}).to_string())
-        .bind(json!({"identity":identity,"enter":transition.receipt}).to_string()).execute(&mut db).await.unwrap();
+        .bind(json!({"identity":identity,"enter":transition.receipt}).to_string()).execute(&mut *fixture).await.unwrap();
     sqlx::query("INSERT INTO engine_flow030_owners VALUES('system','invocation','snapshot','capture','owner','generation','live',?)")
-        .bind("a".repeat(64)).execute(&mut db).await.unwrap();
+        .bind("a".repeat(64)).execute(&mut *fixture).await.unwrap();
     sqlx::query(
         "INSERT INTO engine_flow030_events VALUES('system','invocation','start:enter',?,?,NULL)",
     )
     .bind(json!(event).to_string())
     .bind(json!(transition.receipt).to_string())
-    .execute(&mut db)
+    .execute(&mut *fixture)
     .await
     .unwrap();
     for effect in transition.effects {
         sqlx::query("INSERT INTO engine_flow030_outbox VALUES('system','invocation',?,'start:enter',?,'owner','pending',NULL)")
-            .bind(&effect.id).bind(json!(effect).to_string()).execute(&mut db).await.unwrap();
+            .bind(&effect.id).bind(json!(effect).to_string()).execute(&mut *fixture).await.unwrap();
     }
-    db.close().await.unwrap();
+    fixture.commit().await.unwrap();
+    connection.close().await.unwrap();
     (directory, path, event)
 }
 
@@ -119,12 +122,14 @@ async fn settled_agent(path: &Path) -> FlowEffect030 {
         .unwrap();
     let effect: FlowEffect030 = parse("effect", &raw).unwrap();
     let receipt = agent_handoff(&effect).to_string();
-    sqlx::query("INSERT INTO engine_flow030_handoffs VALUES('system','invocation',?,'owner','generation',?)").bind(&effect.id).bind(&receipt).execute(&mut db).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("INSERT INTO engine_flow030_handoffs VALUES('system','invocation',?,'owner','generation',?)").bind(&effect.id).bind(&receipt).execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE engine_flow030_outbox SET status='settled',settlement_json=?")
         .bind(receipt)
-        .execute(&mut db)
+        .execute(&mut *tx)
         .await
         .unwrap();
+    tx.commit().await.unwrap();
     db.close().await.unwrap();
     effect
 }
@@ -179,7 +184,9 @@ async fn append_event(path: &Path, event_id: &str, kind: FlowEventKind030) -> Fl
         kind,
     };
     let transition = reduce(&plan, &state, &event).unwrap();
-    persist_transition(&mut db, &event, &transition).await;
+    let mut tx = db.begin().await.unwrap();
+    persist_transition(&mut tx, &event, &transition).await;
+    tx.commit().await.unwrap();
     db.close().await.unwrap();
     transition
 }
@@ -189,15 +196,17 @@ async fn settle_host_effect(path: &Path, effect: &FlowEffect030) {
     let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path))
         .await
         .unwrap();
-    sqlx::query("INSERT INTO engine_flow030_handoffs VALUES('system','invocation',?,'owner','generation',?)").bind(&effect.id).bind(&receipt).execute(&mut db).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("INSERT INTO engine_flow030_handoffs VALUES('system','invocation',?,'owner','generation',?)").bind(&effect.id).bind(&receipt).execute(&mut *tx).await.unwrap();
     sqlx::query(
         "UPDATE engine_flow030_outbox SET status='settled',settlement_json=? WHERE effect_id=?",
     )
     .bind(receipt)
     .bind(&effect.id)
-    .execute(&mut db)
+    .execute(&mut *tx)
     .await
     .unwrap();
+    tx.commit().await.unwrap();
     db.close().await.unwrap();
 }
 

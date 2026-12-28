@@ -1428,10 +1428,14 @@ impl Registry {
             let child = parent.join(component);
             let relative = child.strip_prefix(&start).map_err(io::Error::other)?;
             let requested = path.join(relative);
-            if [&child, &requested].into_iter().any(|entry| {
+            let allowed = |entry: &Path| {
                 self.live_path_effect(policy, root, Action::Read, &root.absolute(entry))
-                    != Effect::Allow
-            }) {
+                    == Effect::Allow
+            };
+            // A directory alias may have stricter rules than its resolved target.
+            if !allowed(&child)
+                || (requested.as_os_str() != child.as_os_str() && !allowed(&requested))
+            {
                 continue;
             }
             let kind = entry.file_type()?;
